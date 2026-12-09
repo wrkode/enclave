@@ -558,8 +558,7 @@ impl Store {
             Ok(Document::Index(index)) => index
                 .kept(kept.as_deref())
                 .into_iter()
-                .filter_map(|child| child.platform.as_ref())
-                .filter(|platform| !platform.is_unknown())
+                .filter_map(|child| child.concrete_platform())
                 .map(Platform::to_string)
                 .collect(),
             Ok(Document::Manifest(manifest)) => self

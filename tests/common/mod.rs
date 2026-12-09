@@ -17,8 +17,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use enclave::credentials::Credentials;
 use enclave::digest::Digest;
 use enclave::oci::{
-    Descriptor, Document, Index, Manifest, Platform, ANN_REFERENCE_DIGEST, ANN_SUBJECT,
-    MEDIA_OCI_INDEX, MEDIA_OCI_MANIFEST,
+    Descriptor, Document, Index, Manifest, Platform, ANN_SUBJECT, MEDIA_OCI_INDEX,
+    MEDIA_OCI_MANIFEST,
 };
 use enclave::registry_client::RegistryClient;
 use enclave::report::Reporter;
@@ -162,9 +162,10 @@ fn attestation_manifest(store: &Store, subject: &Descriptor) -> Descriptor {
         "vnd.docker.reference.type".to_string(),
         "attestation-manifest".to_string(),
     );
-    descriptor
-        .annotations
-        .insert(ANN_REFERENCE_DIGEST.to_string(), subject.digest.to_string());
+    descriptor.annotations.insert(
+        "vnd.docker.reference.digest".to_string(),
+        subject.digest.to_string(),
+    );
     descriptor
 }
 

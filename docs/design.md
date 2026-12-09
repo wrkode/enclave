@@ -85,19 +85,22 @@ the selection. A narrowed image still stores the original index unchanged and re
 filter in the `dev.wrkode.enclave.platforms` annotation of its entry. The digest by which
 the image is known, and any signature over it, stay valid.
 
-A filter keeps two sets of index entries:
+A filter drops only the index entries that name a concrete platform it does not select.
+Everything else is kept with all of its blobs:
 
-- the manifests whose platform it selects, and
-- the entries that describe one of those manifests: an entry whose
-  `vnd.docker.reference.digest` annotation holds the digest of a kept manifest. Image
-  builders publish build attestations this way, with the platform `unknown/unknown`, and a
-  container runtime fetches the attestation that belongs to the platform it pulls, so a pull
-  fails without it.
+- the manifests whose platform the filter selects, and
+- every entry that names no concrete platform: no `platform` at all, or the placeholder
+  `unknown/unknown`. Image builders publish build attestations this way, one per platform
+  manifest. Container runtime clients differ in which of them they fetch — some only the one
+  for the platform they pull, some all of them — and fail the pull on any that is missing,
+  so all are kept, including those that describe a platform that was dropped. They are small.
 
-Everything else in the index, including the attestations of platforms that were left out, is
-absent on purpose. `verify`, `save`, `load`, garbage collection and the registry server all
-apply the same rule, so an absent entry is neither a problem nor served. `list` shows the
-selected platforms only. Adding the same image again with another platform widens the filter.
+The manifests of the other platforms, with their configs and layers, are absent on purpose.
+`verify`, `save`, `load`, garbage collection and the registry server all apply this one rule
+(`Index::kept`), so an absent entry is neither a problem nor served, and a missing entry that
+the rule keeps is a problem. `list` shows the selected platforms only. Adding the same image
+again with another platform widens the filter. A filter that selects no concrete platform of
+the index is an error, even when the index has entries without one.
 
 For a single manifest pulled with a filter, the platform is read from the image config and
 compared.
@@ -213,9 +216,10 @@ index over the stored charts, so the server can be used with `helm pull --repo`.
   registry names, and that endpoint must be HTTPS unless the registry itself was reached with
   `--plain-http`. URLs are stripped of user information and query strings before they appear
   in an error message.
-- **Transport.** HTTPS with certificate verification against the bundled web PKI roots is the
-  default for everything fetched. Plain HTTP must be asked for per command or per manifest
-  item.
+- **Transport.** HTTPS with certificate verification is the default for everything fetched.
+  Trust anchors are the web PKI roots compiled into the binary plus the operating system's
+  certificate store (or the file `SSL_CERT_FILE` names), which is how a site's private
+  authority is trusted. Plain HTTP must be asked for per command or per manifest item.
 - **Bounded parsing.** Documents that arrive from outside and are parsed in memory —
   manifests, image configs, token responses, tag lists, chart repository indexes, `Chart.yaml`,
   and the index inside an archive — are read with a size limit. Blobs are streamed to disk
@@ -226,6 +230,22 @@ index over the stored charts, so the server can be used with `helm pull --repo`.
 
 What it does not do: authenticate clients of the servers, terminate TLS, verify signatures,
 or protect against someone with write access to the store directory.
+
+## Architectures
+
+Nothing in the tool is chosen from the machine it runs on. There is no default platform: an
+image keeps every platform of its index unless a filter is given, a filter is compared with
+what the index says and never with the host, and `list` reports what is stored. Sizes and
+offsets are 64-bit throughout, and digests are computed over bytes, so a store, an archive
+and every digest are identical whichever architecture produced them. The tests that cover
+platform selection run on both x86_64 and ARM64 in CI, and one of them deliberately handles
+an image for the architecture the test is not running on.
+
+The `Dockerfile` is the single definition of the static build. Its build stage compiles on
+the target platform's own toolchain (Alpine's Rust image, where the default target is musl and
+linking is static), natively in CI and under emulation when a developer builds the other
+architecture locally. The release binaries, the container image and `hack/build-static.sh`
+all come from that stage.
 
 ## Code layout
 

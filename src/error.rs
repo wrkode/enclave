@@ -67,7 +67,7 @@ pub enum Error {
         source: serde_yaml_ng::Error,
     },
 
-    #[error("request to {url} failed: {source}")]
+    #[error("request to {url} failed: {}", with_causes(.source))]
     Http {
         url: String,
         #[source]
@@ -145,6 +145,22 @@ impl Error {
     }
 }
 
+// The HTTP client reports only "error sending request"; the reason, such as a certificate
+// that is not trusted, is further down the chain of causes.
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(inner) = cause {
+        let detail = inner.to_string();
+        if !text.contains(&detail) {
+            text.push_str(": ");
+            text.push_str(&detail);
+        }
+        cause = inner.source();
+    }
+    text
+}
+
 /// Removes `user:password@` and the query string so a URL is safe to print.
 pub fn redact_url(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
@@ -162,6 +178,35 @@ pub fn redact_url(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("{message}")]
+    struct Layer {
+        message: &'static str,
+        #[source]
+        cause: Option<Box<Layer>>,
+    }
+
+    #[test]
+    fn causes_are_appended_once_each() {
+        let layered = Layer {
+            message: "error sending request",
+            cause: Some(Box::new(Layer {
+                message: "connection failed",
+                cause: Some(Box::new(Layer {
+                    message: "connection failed",
+                    cause: Some(Box::new(Layer {
+                        message: "invalid peer certificate",
+                        cause: None,
+                    })),
+                })),
+            })),
+        };
+        assert_eq!(
+            with_causes(&layered),
+            "error sending request: connection failed: invalid peer certificate"
+        );
+    }
 
     #[test]
     fn redact_url_strips_userinfo_and_query() {

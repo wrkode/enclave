@@ -1,0 +1,83 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and publish, for example v0.1.0
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Check that the tag matches the crate version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$TAG" ]; then
+            echo "tag $TAG does not match version $version in Cargo.toml" >&2
+            exit 1
+          fi
+
+      # Each architecture is built on its own runner; nothing is emulated or cross-compiled.
+      - name: Build the static binary
+        run: hack/build-static.sh ${{ matrix.arch }}
+
+      - name: Check that it is static and runs
+        run: |
+          binary=$(ls dist/enclave-*-linux-${{ matrix.arch }})
+          file "$binary"
+          file "$binary" | grep -Eq 'statically linked|static-pie linked'
+          "$binary" --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enclave-linux-${{ matrix.arch }}
+          path: dist/enclave-*-linux-${{ matrix.arch }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Write the checksums
+        working-directory: dist
+        run: sha256sum enclave-*-linux-* | tee SHA256SUMS
+
+      # Uploading with --clobber lets a manual run repair the assets of an existing release.
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
+          fi
+          gh release upload "$TAG" dist/enclave-*-linux-* dist/SHA256SUMS --clobber

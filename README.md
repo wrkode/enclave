@@ -23,6 +23,49 @@ enclave add / sync  ->  store  ->  enclave save  ->  site.tar.zst
                                                             ->  enclave serve files
 ```
 
+## Platforms
+
+enclave treats x86_64 and ARM64 Linux alike. Nothing it does depends on the machine it runs
+on: an image is stored with every platform it is published for unless you name some, and a
+store built on one architecture is served unchanged from the other.
+
+| What | linux/amd64 | linux/arm64 |
+| --- | --- | --- |
+| Format, lint, tests | CI, on an x86_64 runner | CI, on an ARM64 runner (lint and tests) |
+| Static binary (musl) | CI and releases, built on an x86_64 runner | CI and releases, built on an ARM64 runner |
+| Container image | `ghcr.io/wrkode/enclave` | `ghcr.io/wrkode/enclave` |
+
+Other targets, macOS included, are expected to build from source but are not tested.
+
+### Getting a binary
+
+Each release has a static binary per architecture and a checksum file:
+
+```sh
+curl -LO https://github.com/wrkode/enclave/releases/download/v0.1.0/enclave-0.1.0-linux-arm64
+curl -LO https://github.com/wrkode/enclave/releases/download/v0.1.0/SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+chmod +x enclave-0.1.0-linux-arm64
+```
+
+The binaries have no dependencies, not even a C library, so they run on any Linux of that
+architecture and can be copied straight into an operating system image.
+
+### The container image
+
+`ghcr.io/wrkode/enclave` is a multi-architecture image holding only the binary and a CA
+bundle. It runs as user 65532 with the store at `/store`, and its entrypoint is `enclave`.
+Tags: `main` and the commit hash for every push to `main`, and the version for every release.
+
+```sh
+docker run --rm -v "$PWD/store":/store -p 5000:5000 ghcr.io/wrkode/enclave:main serve registry
+```
+
+That is the form to run as a regional mirror in a cluster: mount the store as a volume,
+read-only if you like, and expose port 5000 (`serve registry`) or 8080 (`serve files`). A
+volume the image's user cannot write to is fine for serving; to add content from a pod, the
+volume must be writable by user or group 65532.
+
 ## Build
 
 With a Rust toolchain:
@@ -36,22 +79,42 @@ cache and build output in Docker volumes (`enclave-cargo`, `enclave-rustup`,
 `enclave-target`), so only `Cargo.lock` is written into the source tree:
 
 ```sh
-hack/cargo.sh build --release
 hack/cargo.sh test
+hack/cargo.sh clippy --all-targets -- -D warnings
 ```
 
-The binary it produces is a Linux binary inside the `enclave-target` volume. To pick up a
-newer toolchain image, remove the `enclave-rustup` volume.
+To pick up a newer toolchain image, remove the `enclave-rustup` volume.
 
-TLS is pure Rust (rustls), so there is no OpenSSL to link and a static build works:
+### Static binaries, for either architecture
+
+TLS is pure Rust (rustls), so there is no OpenSSL to link and the binary can be fully static.
+`hack/build-static.sh` builds it with the `Dockerfile`'s build stage, the same way CI and the
+releases do, and needs only Docker:
 
 ```sh
-rustup target add aarch64-unknown-linux-musl     # or x86_64-unknown-linux-musl
-cargo build --release --target aarch64-unknown-linux-musl
+hack/build-static.sh               # this machine's architecture
+hack/build-static.sh amd64 arm64   # both
 ```
 
-The musl build needs a musl C compiler (`musl-tools` on Debian) for the bundled zstd and
-the TLS crypto.
+The results are `dist/enclave-<version>-linux-<arch>` and `dist/SHA256SUMS` (set
+`ENCLAVE_DIST` for another directory). The architecture that is not this machine's is built
+under Docker's emulation, so you do not need both kinds of machine. On an Apple Silicon Mac
+a first build takes about 35 seconds for arm64 and about a minute and a half for amd64.
+
+To build the image itself:
+
+```sh
+docker build -t enclave .                                  # this machine's architecture
+docker build --platform linux/amd64 -t enclave:amd64 .     # the other one, emulated
+```
+
+With a Rust toolchain and a musl C compiler (`musl-tools` on Debian and Ubuntu) the static
+binary can also be built directly:
+
+```sh
+rustup target add x86_64-unknown-linux-musl      # or aarch64-unknown-linux-musl
+cargo build --release --target x86_64-unknown-linux-musl
+```
 
 ## A two-minute walkthrough
 
@@ -94,7 +157,7 @@ The store lives in `./store` unless `--store <dir>` or `ENCLAVE_STORE` says othe
 
 | Command | What it does |
 | --- | --- |
-| `enclave add image <ref> [--platform os/arch[/variant]]... [--no-signatures] [--plain-http]` | Pulls an image by tag or digest. Keeps all platforms unless `--platform` is given. Also stores the image's cosign signature when one is published. |
+| `enclave add image <ref> [--platform os/arch[/variant]]... [--no-signatures] [--plain-http]` | Pulls an image by tag or digest. Keeps all platforms unless `--platform` is given; `x86_64` and `aarch64` are read as `amd64` and `arm64`. Also stores the image's cosign signature when one is published. |
 | `enclave add chart <name> --repo <url> [--version v] [--add-images] [--platform ...]` | Fetches a chart from a classic repository (`https://...`) or a registry (`oci://...`). Without `--version`, takes the highest stable release. |
 | `enclave add file <path or url> [--name n]` | Stores a file under a flat name. |
 | `enclave sync -f manifest.yaml` | Adds everything a content manifest lists. |
@@ -190,12 +253,17 @@ path (`<host>:5000/ghcr.io/org/app:v1`).
 
 Charts are served under their chart name, and files under `files/<lowercased name>:latest`.
 
-## Credentials
+## Credentials and certificates
 
 Pulls are anonymous unless `~/.docker/config.json` (or `$DOCKER_CONFIG/config.json`) has an
 entry for the registry under `auths`, as `docker login` writes it when no credential helper is
 configured. Credentials are sent only to that registry or to the token endpoint it names, and
 are never printed.
+
+HTTPS servers are verified against the public certificate authorities built into the binary
+and, in addition, against the operating system's certificate store. For a registry or
+repository signed by a private authority, add that authority to the system store, or point
+`SSL_CERT_FILE` at a PEM file containing it.
 
 ## Limits of this version
 
@@ -208,9 +276,14 @@ are never printed.
   image's top-level digest is looked up; signatures and attestations attached through the
   referrers API are not fetched.
 - An image added with `--platform` keeps its original index, so its digest and signature stay
-  valid, and keeps the build attestation of each selected platform, which container runtimes
-  ask for. `copy` cannot push such an image to a registry that insists on every entry of the
-  index being present.
+  valid. Only the image manifests and layers of the other platforms are left out; index
+  entries that name no platform, such as build attestations, are all kept because container
+  runtimes fetch them. `copy` cannot push such an image to a registry that insists on every
+  entry of the index being present.
+- A client that fetches every platform its host can run needs all of them in the filter. The
+  kubelet (through CRI) and Docker pull only the best match, so one platform is enough for
+  them. containerd's own `ctr images pull` also asks for `linux/386` on an amd64 host, and for
+  the older arm variants on an arm64 host.
 - Credential helpers (`credsStore`, `credHelpers`) and identity tokens are not supported.
 - Docker schema 1 manifests are not supported. Layers hosted outside the registry
   (foreign layers) are skipped with a warning.

@@ -1,0 +1,74 @@
+name: image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  # Each architecture is built on its own runner and pushed under a tag that names it.
+  build:
+    name: build (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      ARCH_IMAGE: ghcr.io/${{ github.repository }}:${{ github.sha }}-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to the registry
+        env:
+          TOKEN: ${{ github.token }}
+        run: echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build the image
+        run: docker build --platform linux/${{ matrix.arch }} --provenance=false --tag "$ARCH_IMAGE" .
+
+      - name: Check that it runs
+        run: docker run --rm "$ARCH_IMAGE" --version
+
+      - name: Push the image
+        run: docker push "$ARCH_IMAGE"
+
+  # Joins the two images into one multi-architecture tag per name.
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - name: Log in to the registry
+        env:
+          TOKEN: ${{ github.token }}
+        run: echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Publish the tags
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/v*) names="$GITHUB_SHA ${GITHUB_REF_NAME#v}" ;;
+            refs/heads/main) names="$GITHUB_SHA main" ;;
+            *) names="$GITHUB_SHA" ;;
+          esac
+          tags=""
+          for name in $names; do
+            tags="$tags --tag $IMAGE:$name"
+          done
+          # shellcheck disable=SC2086
+          docker buildx imagetools create $tags "$IMAGE:$GITHUB_SHA-amd64" "$IMAGE:$GITHUB_SHA-arm64"
+          docker buildx imagetools inspect "$IMAGE:$GITHUB_SHA"
