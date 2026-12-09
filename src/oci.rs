@@ -27,6 +27,8 @@ pub const ACCEPT_MANIFESTS: &str = "application/vnd.oci.image.index.v1+json, \
 pub const ANN_REF_NAME: &str = "org.opencontainers.image.ref.name";
 pub const ANN_TITLE: &str = "org.opencontainers.image.title";
 pub const ANN_VERSION: &str = "org.opencontainers.image.version";
+/// Set on an index entry, such as a build attestation, that describes another entry of the index.
+pub const ANN_REFERENCE_DIGEST: &str = "vnd.docker.reference.digest";
 pub const ANN_KIND: &str = "dev.wrkode.enclave.kind";
 pub const ANN_PLATFORMS: &str = "dev.wrkode.enclave.platforms";
 pub const ANN_SUBJECT: &str = "dev.wrkode.enclave.subject";
@@ -189,6 +191,38 @@ impl Index {
     }
 }
 
+impl Index {
+    /// The entries a platform filter keeps; `None` keeps everything.
+    // Runtimes fetch the attestation of the platform they pull, so it stays with its platform.
+    pub fn kept(&self, filter: Option<&[Platform]>) -> Vec<&Descriptor> {
+        let Some(filter) = filter else {
+            return self.manifests.iter().collect();
+        };
+        let selected = |child: &Descriptor| {
+            child
+                .platform
+                .as_ref()
+                .is_some_and(|platform| filter.iter().any(|f| f.selects(platform)))
+        };
+        let platforms: Vec<&Digest> = self
+            .manifests
+            .iter()
+            .filter(|child| selected(child))
+            .map(|child| &child.digest)
+            .collect();
+        self.manifests
+            .iter()
+            .filter(|child| {
+                selected(child)
+                    || child
+                        .annotations
+                        .get(ANN_REFERENCE_DIGEST)
+                        .is_some_and(|target| platforms.iter().any(|d| d.as_str() == target))
+            })
+            .collect()
+    }
+}
+
 // One document is parsed, read and dropped at a time, so boxing the larger variant gains nothing.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
@@ -287,6 +321,42 @@ mod tests {
     fn arm64_v8_and_plain_arm64_select_each_other() {
         assert!(platform("linux/arm64/v8").selects(&platform("linux/arm64")));
         assert!(platform("linux/arm64").selects(&platform("linux/arm64/v8")));
+    }
+
+    fn child(content: &str, os_arch: &str, describes: Option<&Descriptor>) -> Descriptor {
+        let mut child = Descriptor::new(MEDIA_OCI_MANIFEST, Digest::of(content.as_bytes()), 1);
+        child.platform = Some(platform(os_arch));
+        if let Some(target) = describes {
+            child
+                .annotations
+                .insert(ANN_REFERENCE_DIGEST.to_string(), target.digest.to_string());
+        }
+        child
+    }
+
+    #[test]
+    fn a_filter_keeps_a_platform_together_with_the_entries_that_describe_it() {
+        let amd = child("amd", "linux/amd64", None);
+        let arm = child("arm", "linux/arm64", None);
+        let amd_attestation = child("amd-att", "unknown/unknown", Some(&amd));
+        let arm_attestation = child("arm-att", "unknown/unknown", Some(&arm));
+        let unrelated = child("other", "unknown/unknown", None);
+        let index = Index {
+            manifests: vec![
+                amd.clone(),
+                arm.clone(),
+                amd_attestation,
+                arm_attestation.clone(),
+                unrelated,
+            ],
+            ..Index::empty()
+        };
+
+        assert_eq!(index.kept(None).len(), 5);
+        let filter = [platform("linux/arm64")];
+        assert_eq!(index.kept(Some(&filter)), vec![&arm, &arm_attestation]);
+        let nothing = [platform("linux/riscv64")];
+        assert!(index.kept(Some(&nothing)).is_empty());
     }
 
     #[test]

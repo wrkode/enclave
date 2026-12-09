@@ -208,7 +208,9 @@ are never printed.
   image's top-level digest is looked up; signatures and attestations attached through the
   referrers API are not fetched.
 - An image added with `--platform` keeps its original index, so its digest and signature stay
-  valid, but `copy` cannot push it to a registry that insists on every platform being present.
+  valid, and keeps the build attestation of each selected platform, which container runtimes
+  ask for. `copy` cannot push such an image to a registry that insists on every entry of the
+  index being present.
 - Credential helpers (`credsStore`, `credHelpers`) and identity tokens are not supported.
 - Docker schema 1 manifests are not supported. Layers hosted outside the registry
   (foreign layers) are skipped with a warning.

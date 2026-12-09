@@ -80,12 +80,24 @@ The manifest the registry returns is stored byte for byte, so the image keeps it
 Both OCI and Docker v2 schema 2 media types are accepted, for single manifests and for
 indexes (manifest lists).
 
-For an index, every platform manifest and its blobs are fetched, unless `--platform` narrows
+For an index, every manifest it lists and its blobs are fetched, unless `--platform` narrows
 the selection. A narrowed image still stores the original index unchanged and records the
 filter in the `dev.wrkode.enclave.platforms` annotation of its entry. The digest by which
-the image is known, and any signature over it, stay valid. Platforms outside the filter are
-simply absent, and `verify`, `save` and the registry server treat them as such. Adding the
-same image again with another platform widens the filter.
+the image is known, and any signature over it, stay valid.
+
+A filter keeps two sets of index entries:
+
+- the manifests whose platform it selects, and
+- the entries that describe one of those manifests: an entry whose
+  `vnd.docker.reference.digest` annotation holds the digest of a kept manifest. Image
+  builders publish build attestations this way, with the platform `unknown/unknown`, and a
+  container runtime fetches the attestation that belongs to the platform it pulls, so a pull
+  fails without it.
+
+Everything else in the index, including the attestations of platforms that were left out, is
+absent on purpose. `verify`, `save`, `load`, garbage collection and the registry server all
+apply the same rule, so an absent entry is neither a problem nor served. `list` shows the
+selected platforms only. Adding the same image again with another platform widens the filter.
 
 For a single manifest pulled with a filter, the platform is read from the image config and
 compared.

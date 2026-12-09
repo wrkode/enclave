@@ -193,17 +193,8 @@ async fn pull_tree(
             Ok(false)
         }
         Document::Index(index) => {
-            let selected: Vec<&Descriptor> = index
-                .manifests
-                .iter()
-                .filter(|child| {
-                    platforms.is_empty()
-                        || child
-                            .platform
-                            .as_ref()
-                            .is_some_and(|p| platforms.iter().any(|f| f.selects(p)))
-                })
-                .collect();
+            let filter = (!platforms.is_empty()).then_some(platforms);
+            let selected = index.kept(filter);
             if selected.is_empty() && !platforms.is_empty() {
                 let available: Vec<String> = index
                     .manifests

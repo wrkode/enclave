@@ -17,7 +17,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use enclave::credentials::Credentials;
 use enclave::digest::Digest;
 use enclave::oci::{
-    Descriptor, Index, Manifest, Platform, ANN_SUBJECT, MEDIA_OCI_INDEX, MEDIA_OCI_MANIFEST,
+    Descriptor, Document, Index, Manifest, Platform, ANN_REFERENCE_DIGEST, ANN_SUBJECT,
+    MEDIA_OCI_INDEX, MEDIA_OCI_MANIFEST,
 };
 use enclave::registry_client::RegistryClient;
 use enclave::report::Reporter;
@@ -119,6 +120,91 @@ pub fn put_image(store: &Store, name: &str, seed: u64) -> ImageFixture {
         amd64,
         arm64,
     }
+}
+
+pub struct AttestedFixture {
+    pub image: ImageFixture,
+    pub amd64_attestation: Descriptor,
+    pub arm64_attestation: Descriptor,
+}
+
+// Shaped like the build attestations image builders publish next to each platform manifest.
+fn attestation_manifest(store: &Store, subject: &Descriptor) -> Descriptor {
+    let config = serde_json::json!({
+        "architecture": "unknown",
+        "os": "unknown",
+        "config": { "Labels": { "describes": subject.digest.to_string() } }
+    });
+    let statement = format!("{{\"subject\":[{{\"digest\":\"{}\"}}]}}", subject.digest);
+    let manifest = Manifest {
+        schema_version: 2,
+        media_type: Some(MEDIA_OCI_MANIFEST.to_string()),
+        artifact_type: None,
+        config: blob(
+            store,
+            config.to_string().as_bytes(),
+            "application/vnd.oci.image.config.v1+json",
+        ),
+        layers: vec![blob(
+            store,
+            statement.as_bytes(),
+            "application/vnd.in-toto+json",
+        )],
+        annotations: BTreeMap::new(),
+    };
+    let mut descriptor = blob(
+        store,
+        &serde_json::to_vec(&manifest).unwrap(),
+        MEDIA_OCI_MANIFEST,
+    );
+    descriptor.platform = Some(Platform::parse("unknown/unknown").unwrap());
+    descriptor.annotations.insert(
+        "vnd.docker.reference.type".to_string(),
+        "attestation-manifest".to_string(),
+    );
+    descriptor
+        .annotations
+        .insert(ANN_REFERENCE_DIGEST.to_string(), subject.digest.to_string());
+    descriptor
+}
+
+/// Stores a two-platform image whose index also lists one attestation manifest per platform.
+pub fn put_attested_image(store: &Store, name: &str, seed: u64) -> AttestedFixture {
+    let amd64 = platform_manifest(store, seed, "linux/amd64");
+    let arm64 = platform_manifest(store, seed, "linux/arm64");
+    let amd64_attestation = attestation_manifest(store, &amd64);
+    let arm64_attestation = attestation_manifest(store, &arm64);
+    let index = Index {
+        manifests: vec![
+            amd64.clone(),
+            arm64.clone(),
+            amd64_attestation.clone(),
+            arm64_attestation.clone(),
+        ],
+        ..Index::empty()
+    };
+    let index = blob(store, &serde_json::to_vec(&index).unwrap(), MEDIA_OCI_INDEX);
+    store.put_entry(name, Kind::Image, index.clone()).unwrap();
+    AttestedFixture {
+        image: ImageFixture {
+            name: name.to_string(),
+            index,
+            amd64,
+            arm64,
+        },
+        amd64_attestation,
+        arm64_attestation,
+    }
+}
+
+/// File names of a manifest blob and of the config and layers it lists.
+pub fn manifest_blobs(store: &Store, manifest: &Descriptor) -> BTreeSet<String> {
+    let mut names = BTreeSet::from([manifest.digest.hex().to_string()]);
+    if let Document::Manifest(document) = store.read_document(&manifest.digest).unwrap() {
+        names.insert(document.config.digest.hex().to_string());
+        names.extend(document.layers.iter().map(|l| l.digest.hex().to_string()));
+    }
+    names
 }
 
 /// Stores a signature artifact for `subject` under the tag a verifier would look for.

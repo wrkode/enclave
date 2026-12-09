@@ -532,10 +532,8 @@ impl Store {
                         .push(format!("{owner}: image indexes are nested too deeply"));
                     return;
                 }
-                for child in &index.manifests {
-                    if is_kept(kept, child) {
-                        self.walk(child, owner, kept, depth + 1, closure);
-                    }
+                for child in index.kept(kept) {
+                    self.walk(child, owner, kept, depth + 1, closure);
                 }
             }
             Err(e) => closure.problems.push(format!("{owner}: {e}")),
@@ -558,9 +556,8 @@ impl Store {
         let kept = entry.kept_platforms();
         match self.read_document(&entry.descriptor.digest) {
             Ok(Document::Index(index)) => index
-                .manifests
-                .iter()
-                .filter(|child| is_kept(kept.as_deref(), child))
+                .kept(kept.as_deref())
+                .into_iter()
                 .filter_map(|child| child.platform.as_ref())
                 .filter(|platform| !platform.is_unknown())
                 .map(Platform::to_string)
@@ -677,16 +674,6 @@ impl Store {
             report.bytes += size;
         }
         Ok(report)
-    }
-}
-
-fn is_kept(kept: Option<&[Platform]>, child: &Descriptor) -> bool {
-    match kept {
-        None => true,
-        Some(kept) => child
-            .platform
-            .as_ref()
-            .is_some_and(|platform| kept.iter().any(|k| k.selects(platform))),
     }
 }
 

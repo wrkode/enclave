@@ -550,3 +550,76 @@ async fn a_single_platform_image_of_the_wrong_platform_leaves_nothing_behind() {
     assert!(pulled.entries().unwrap().is_empty());
     assert!(blob_names(&pulled).is_empty());
 }
+
+#[tokio::test]
+async fn a_platform_filter_keeps_the_attestation_of_the_chosen_platform() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = new_store(dir.path(), "source");
+    let fixture = put_attested_image(&source, SOURCE_IMAGE, 17);
+    let server = start(serve::registry::router(source.clone())).await;
+
+    let pulled = new_store(dir.path(), "pulled");
+    let reference = local_ref(&server, "team/demo:1.0");
+    let arm_only = ImageOptions {
+        platforms: vec![Platform::parse("linux/arm64").unwrap()],
+        ..plain_http()
+    };
+    let outcome = add_image(&pulled, &client(), &reference, &arm_only, &Silent)
+        .await
+        .unwrap();
+    assert_eq!(outcome.digest, fixture.image.index.digest);
+
+    // Exactly the index, the arm64 manifest, its attestation and their blobs: nothing of amd64.
+    let mut expected = manifest_blobs(&source, &fixture.image.arm64);
+    expected.extend(manifest_blobs(&source, &fixture.arm64_attestation));
+    expected.insert(fixture.image.index.digest.hex().to_string());
+    assert_eq!(blob_names(&pulled), expected);
+    assert!(!pulled.has_blob(&fixture.image.amd64.digest));
+    assert!(!pulled.has_blob(&fixture.amd64_attestation.digest));
+    assert_verified(&pulled);
+
+    // The attestation is kept for the runtime, and is not a platform of its own.
+    let entry = pulled.find(&reference.canonical()).unwrap().unwrap();
+    assert_eq!(pulled.platforms(&entry), vec!["linux/arm64"]);
+
+    let mirror = start(serve::registry::router(pulled.clone())).await;
+    let http = reqwest::Client::new();
+    for (manifest, status) in [
+        (&fixture.image.arm64, 200),
+        (&fixture.arm64_attestation, 200),
+        (&fixture.image.amd64, 404),
+        (&fixture.amd64_attestation, 404),
+    ] {
+        let url = mirror.url(&format!("/v2/team/demo/manifests/{}", manifest.digest));
+        let answer = http.get(url).send().await.unwrap().status().as_u16();
+        assert_eq!(answer, status, "{}", manifest.digest);
+    }
+
+    let loaded = save_and_load(&pulled, dir.path(), "loaded");
+    assert_verified(&loaded);
+    assert_eq!(entry_digests(&loaded), entry_digests(&pulled));
+    assert_eq!(blob_names(&loaded), expected);
+
+    let (_, gc) = loaded.remove(&reference.canonical()).unwrap();
+    assert_eq!(gc.removed, expected.len());
+    assert!(blob_names(&loaded).is_empty());
+}
+
+#[tokio::test]
+async fn without_a_filter_every_attestation_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = new_store(dir.path(), "source");
+    let fixture = put_attested_image(&source, SOURCE_IMAGE, 18);
+    let server = start(serve::registry::router(source.clone())).await;
+    let pulled = new_store(dir.path(), "pulled");
+    let reference = local_ref(&server, "team/demo:1.0");
+    add_image(&pulled, &client(), &reference, &plain_http(), &Silent)
+        .await
+        .unwrap();
+
+    assert_eq!(blob_names(&pulled), blob_names(&source));
+    assert!(pulled.has_blob(&fixture.amd64_attestation.digest));
+    let entry = pulled.find(&reference.canonical()).unwrap().unwrap();
+    assert_eq!(pulled.platforms(&entry), vec!["linux/amd64", "linux/arm64"]);
+    assert_verified(&pulled);
+}
