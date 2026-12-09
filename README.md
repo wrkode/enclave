@@ -280,6 +280,10 @@ repository signed by a private authority, add that authority to the system store
   entries that name no platform, such as build attestations, are all kept because container
   runtimes fetch them. `copy` cannot push such an image to a registry that insists on every
   entry of the index being present.
+- A client that fetches every platform its host can run needs all of them in the filter. The
+  kubelet (through CRI) and Docker pull only the best match, so one platform is enough for
+  them. containerd's own `ctr images pull` also asks for `linux/386` on an amd64 host, and for
+  the older arm variants on an arm64 host.
 - Credential helpers (`credsStore`, `credHelpers`) and identity tokens are not supported.
 - Docker schema 1 manifests are not supported. Layers hosted outside the registry
   (foreign layers) are skipped with a warning.
