@@ -77,8 +77,12 @@ pub async fn copy(
             },
             plain_http: options.plain_http,
         };
+        let separator = if tag.is_some() { ':' } else { '@' };
         let identifier = tag.unwrap_or_else(|| entry.descriptor.digest.to_string());
-        let target = format!("{}/{}:{identifier}", remote.registry, remote.repository);
+        let target = format!(
+            "{}/{}{separator}{identifier}",
+            remote.registry, remote.repository
+        );
         match push_entry(store, client, &remote, &entry, &identifier, &mut report).await {
             Ok(()) => {
                 out.info(&format!("{} -> {target}", entry.name));
