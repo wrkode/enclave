@@ -411,6 +411,19 @@ async fn push_handle(State(state): State<Arc<PushRegistry>>, request: Request) -
                 .to_vec();
             let digest = Digest::of(&body).to_string();
             let mut manifests = state.manifests.lock().unwrap();
+            // Like a real registry, refuse an index whose platform manifests were not pushed first.
+            let document: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let children = document["manifests"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let complete = children.iter().all(|child| {
+                let child = child["digest"].as_str().unwrap_or_default().to_string();
+                manifests.contains_key(&(name.clone(), child))
+            });
+            if !complete {
+                return reply(StatusCode::BAD_REQUEST);
+            }
             manifests.insert((name.clone(), digest), (content_type.clone(), body.clone()));
             manifests.insert((name, reference), (content_type, body));
             return reply(StatusCode::CREATED);

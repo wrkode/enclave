@@ -19,6 +19,7 @@ pub struct CopyOptions {
 pub struct CopyReport {
     pub pushed: Vec<String>,
     pub skipped: Vec<String>,
+    pub failed: Vec<(String, String)>,
     pub blobs_uploaded: usize,
     pub blobs_present: usize,
 }
@@ -42,6 +43,7 @@ pub fn parse_destination(to: &str) -> Result<(String, Option<String>)> {
 }
 
 /// Pushes every entry under the repository name the local registry serves it with.
+/// An entry that cannot be pushed is recorded in the report and the rest still go.
 pub async fn copy(
     store: &Store,
     client: &RegistryClient,
@@ -71,12 +73,30 @@ pub async fn copy(
             plain_http: options.plain_http,
         };
         let identifier = tag.unwrap_or_else(|| entry.descriptor.digest.to_string());
-        push_entry(store, client, &remote, &entry, &identifier, &mut report).await?;
         let target = format!("{}/{}:{identifier}", remote.registry, remote.repository);
-        out.info(&format!("{} -> {target}", entry.name));
-        report.pushed.push(target);
+        match push_entry(store, client, &remote, &entry, &identifier, &mut report).await {
+            Ok(()) => {
+                out.info(&format!("{} -> {target}", entry.name));
+                report.pushed.push(target);
+            }
+            Err(e) => {
+                let reason = explain(&entry, &e);
+                out.warn(&format!("{}: {reason}", entry.name));
+                report.failed.push((entry.name, reason));
+            }
+        }
     }
     Ok(report)
+}
+
+// Registries check that an index's platforms are all present, which a filtered image cannot satisfy.
+fn explain(entry: &Entry, error: &Error) -> String {
+    match error {
+        Error::Status { status: 400, .. } if entry.kept_platforms().is_some() => format!(
+            "the destination refuses an image index with platforms missing, and this image was added with a platform filter; add it without --platform to copy it ({error})"
+        ),
+        _ => error.to_string(),
+    }
 }
 
 async fn push_entry(

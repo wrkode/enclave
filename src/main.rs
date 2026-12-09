@@ -193,8 +193,13 @@ async fn main() -> ExitCode {
     }
 }
 
+// An unreadable Docker configuration should not stop anonymous pulls, so it only warns.
 fn client() -> Result<RegistryClient> {
-    RegistryClient::new(Credentials::from_default_location()?)
+    let credentials = Credentials::from_default_location().unwrap_or_else(|e| {
+        Stderr.warn(&format!("{e}; continuing without credentials"));
+        Credentials::anonymous()
+    });
+    RegistryClient::new(credentials)
 }
 
 async fn blocking<T: Send + 'static>(
@@ -384,12 +389,14 @@ async fn run(cli: Cli) -> Result<()> {
             let options = CopyOptions { to, plain_http };
             let report = copy(&store, &client()?, &options, &out).await?;
             println!(
-                "pushed {} item(s), {} blob(s) uploaded, {} already there, {} skipped",
+                "pushed {} item(s), {} blob(s) uploaded, {} already there, {} skipped, {} failed",
                 report.pushed.len(),
                 report.blobs_uploaded,
                 report.blobs_present,
-                report.skipped.len()
+                report.skipped.len(),
+                report.failed.len()
             );
+            failures(&report.failed)?;
         }
     }
     Ok(())

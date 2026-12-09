@@ -216,6 +216,15 @@ impl Store {
         })
     }
 
+    /// Deletes a blob the caller has just written and that no manifest in the store refers to.
+    pub fn discard_blob(&self, digest: &Digest) -> Result<()> {
+        let path = self.blob_path(digest);
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(Error::path(&path, e)),
+            _ => Ok(()),
+        }
+    }
+
     /// Reads a blob that is expected to be JSON, refusing anything implausibly large.
     pub fn read_small_blob(&self, digest: &Digest) -> Result<Vec<u8>> {
         let file = self.open_blob(digest)?;
@@ -399,7 +408,8 @@ impl Store {
         self.write_index(&index)
     }
 
-    /// Finds the entry a user means: an exact name, an image in short form, or a chart name.
+    /// Finds the entry a user means: an exact name, an image in short form or without its
+    /// registry host, or a chart name.
     pub fn resolve(&self, input: &str) -> Result<Entry> {
         let entries = self.entries()?;
         if let Some(entry) = entries.iter().find(|e| e.name == input) {
@@ -411,16 +421,23 @@ impl Store {
                 return Ok(entry.clone());
             }
         }
-        let charts: Vec<&Entry> = entries
+        // Last, the forms the servers use: a chart name, or an image without its registry host.
+        let matches: Vec<&Entry> = entries
             .iter()
-            .filter(|e| e.kind == Kind::Chart)
-            .filter(|e| e.name.split(':').next() == Some(input))
+            .filter(|e| match e.kind {
+                Kind::Chart => e.name.split(':').next() == Some(input),
+                Kind::Image => e
+                    .name
+                    .split_once('/')
+                    .is_some_and(|(_, without_host)| without_host == input),
+                Kind::File | Kind::Signature => false,
+            })
             .collect();
-        match charts.as_slice() {
+        match matches.as_slice() {
             [] => Err(Error::NotFound(input.to_string())),
             [only] => Ok((*only).clone()),
             many => Err(Error::Ambiguous(format!(
-                "{input} matches several charts, name one of: {}",
+                "{input} matches several items, name one of: {}",
                 many.iter()
                     .map(|e| e.name.as_str())
                     .collect::<Vec<_>>()
@@ -1099,6 +1116,10 @@ mod tests {
             "docker.io/library/busybox:1.36"
         );
         assert_eq!(store.resolve("demo").unwrap().name, "demo:1.0.0");
+        assert_eq!(
+            store.resolve("library/busybox:1.36").unwrap().name,
+            "docker.io/library/busybox:1.36"
+        );
         assert!(matches!(store.resolve("nope"), Err(Error::NotFound(_))));
 
         store.put_entry("demo:2.0.0", Kind::Chart, chart).unwrap();

@@ -178,9 +178,16 @@ async fn pull_tree(
 ) -> Result<bool> {
     match Document::parse(&top.bytes, top.digest.as_str())? {
         Document::Manifest(manifest) => {
+            let had_config = store.has_blob(&manifest.config.digest);
             pull_blob(store, client, remote, &manifest.config, counters).await?;
             if !platforms.is_empty() {
-                check_single_platform(store, &manifest, platforms)?;
+                // The platform is only known from the config, so a mismatch is found after fetching it.
+                if let Err(e) = check_single_platform(store, &manifest, platforms) {
+                    if !had_config {
+                        store.discard_blob(&manifest.config.digest)?;
+                    }
+                    return Err(e);
+                }
             }
             pull_layers(store, client, remote, &manifest, counters, out).await?;
             Ok(false)

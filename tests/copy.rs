@@ -9,11 +9,11 @@ use common::*;
 use enclave::copy::{copy, CopyOptions};
 use enclave::file::{add_file, FileOptions};
 use enclave::image::{add_image, ImageOptions};
+use enclave::oci::Platform;
 use enclave::reference::Reference;
 use enclave::report::Silent;
 use enclave::serve;
 use enclave::store::Store;
-use enclave::Error;
 
 async fn source_store(dir: &std::path::Path) -> (Store, ImageFixture) {
     let store = new_store(dir, "source");
@@ -151,9 +151,52 @@ async fn copying_into_the_read_only_registry_fails_cleanly() {
         to: server.host(),
         plain_http: true,
     };
-    let err = copy(&source, &client(), &options, &Silent)
-        .await
-        .unwrap_err();
-    assert!(matches!(err, Error::Status { status: 405, .. }), "{err}");
+    let report = copy(&source, &client(), &options, &Silent).await.unwrap();
+    assert!(report.pushed.is_empty());
+    assert_eq!(report.failed.len(), 4);
+    for (name, reason) in &report.failed {
+        assert!(reason.contains("HTTP 405"), "{name}: {reason}");
+    }
     assert_eq!(target.entries().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_platform_filtered_image_is_reported_and_the_rest_are_pushed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (full, image) = source_store(dir.path()).await;
+    let upstream = start(serve::registry::router(full)).await;
+
+    // Build a store that holds one platform of the image, plus a chart.
+    let filtered = new_store(dir.path(), "filtered");
+    let reference = Reference::parse(&format!("{}/team/demo:1.0", upstream.host())).unwrap();
+    let options = ImageOptions {
+        platforms: vec![Platform::parse("linux/arm64").unwrap()],
+        signatures: false,
+        plain_http: true,
+        skip_if_present: false,
+    };
+    add_image(&filtered, &client(), &reference, &options, &Silent)
+        .await
+        .unwrap();
+    put_chart(&filtered, &demo_chart("1.2.3"));
+
+    let registry = Arc::new(PushRegistry::default());
+    let server = start(push_router(registry.clone())).await;
+    let options = CopyOptions {
+        to: server.host(),
+        plain_http: true,
+    };
+    let report = copy(&filtered, &client(), &options, &Silent).await.unwrap();
+
+    assert_eq!(report.pushed.len(), 1);
+    assert_eq!(report.failed.len(), 1);
+    assert!(
+        report.failed[0].1.contains("platform filter"),
+        "{:?}",
+        report.failed
+    );
+    // The platform that is held was still pushed by digest, so it can be pulled directly.
+    let manifests = registry.manifests.lock().unwrap();
+    assert!(manifests.contains_key(&("team/demo".to_string(), image.arm64.digest.to_string())));
+    assert!(!manifests.contains_key(&("team/demo".to_string(), "1.0".to_string())));
 }

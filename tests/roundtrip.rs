@@ -1,6 +1,5 @@
-//! Round trips that need no internet: content is served by enclave's own servers from a
-//! fixture store, fetched by enclave's own client into a second store, archived, loaded
-//! into a third, and compared.
+//! Round trips without internet: enclave's servers serve a fixture store, its client fills
+//! a second store from them, and an archive of that is loaded into a third and compared.
 
 mod common;
 
@@ -529,4 +528,25 @@ async fn removing_an_image_leaves_a_store_that_still_verifies() {
     assert!(gc.removed > 0);
     assert_eq!(blob_names(&source), before_chart_only);
     assert_verified(&source);
+}
+
+#[tokio::test]
+async fn a_single_platform_image_of_the_wrong_platform_leaves_nothing_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = new_store(dir.path(), "source");
+    let fixture = put_image(&source, SOURCE_IMAGE, 16);
+    let server = start(serve::registry::router(source)).await;
+    let pulled = new_store(dir.path(), "pulled");
+
+    let reference = local_ref(&server, &format!("team/demo@{}", fixture.amd64.digest));
+    let options = ImageOptions {
+        platforms: vec![Platform::parse("linux/arm64").unwrap()],
+        ..plain_http()
+    };
+    let err = add_image(&pulled, &client(), &reference, &options, &Silent)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("linux/amd64"), "{err}");
+    assert!(pulled.entries().unwrap().is_empty());
+    assert!(blob_names(&pulled).is_empty());
 }
