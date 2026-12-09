@@ -9,7 +9,7 @@ use axum::http::header::ALLOW;
 use axum::http::{HeaderValue, Method, Response, StatusCode};
 use axum::Router;
 
-use super::{blob_response, percent_decode, text};
+use super::{blob_response, log_request, percent_decode, text};
 use crate::chart;
 use crate::error::{Error, Result};
 use crate::extract::{payload, Payload};
@@ -21,12 +21,21 @@ const PLAIN: &str = "text/plain; charset=utf-8";
 
 struct FilesState {
     store: Store,
+    log_requests: bool,
 }
 
 pub fn router(store: Store) -> Router {
+    router_with(store, false)
+}
+
+/// The same router, optionally writing a line per request to standard error.
+pub fn router_with(store: Store, log_requests: bool) -> Router {
     Router::new()
         .fallback(handle)
-        .with_state(Arc::new(FilesState { store }))
+        .with_state(Arc::new(FilesState {
+            store,
+            log_requests,
+        }))
 }
 
 /// Everything the server offers, keyed by the file name it is requested with.
@@ -78,6 +87,14 @@ fn not_found() -> Response<Body> {
 }
 
 async fn handle(State(state): State<Arc<FilesState>>, request: Request) -> Response<Body> {
+    let method = request.method().clone();
+    let target = request.uri().to_string();
+    let response = respond(&state, request).await;
+    log_request(state.log_requests, &method, &target, &response);
+    response
+}
+
+async fn respond(state: &FilesState, request: Request) -> Response<Body> {
     let method = request.method();
     if method != Method::GET && method != Method::HEAD {
         let mut response = text(

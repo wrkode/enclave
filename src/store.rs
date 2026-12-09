@@ -32,6 +32,7 @@ pub enum Kind {
     Chart,
     File,
     Signature,
+    Referrer,
 }
 
 impl Kind {
@@ -41,6 +42,7 @@ impl Kind {
             Kind::Chart => "chart",
             Kind::File => "file",
             Kind::Signature => "signature",
+            Kind::Referrer => "referrer",
         }
     }
 
@@ -50,6 +52,7 @@ impl Kind {
             "chart" => Some(Kind::Chart),
             "file" => Some(Kind::File),
             "signature" => Some(Kind::Signature),
+            "referrer" => Some(Kind::Referrer),
             _ => None,
         }
     }
@@ -87,6 +90,21 @@ impl Entry {
         self.descriptor.annotations.get(key).map(String::as_str)
     }
 
+    /// The digest a signature or referrer entry is about.
+    pub fn subject(&self) -> Option<&str> {
+        self.annotation(ANN_SUBJECT)
+    }
+
+    /// The registry and repository an image, signature or referrer entry belongs to.
+    pub fn repository(&self) -> Option<String> {
+        match self.kind {
+            Kind::Image | Kind::Signature | Kind::Referrer => Reference::parse(&self.name)
+                .ok()
+                .map(|r| format!("{}/{}", r.registry, r.repository)),
+            Kind::Chart | Kind::File => None,
+        }
+    }
+
     /// The platform filter the image was added with, or `None` when every platform is kept.
     pub fn kept_platforms(&self) -> Option<Vec<Platform>> {
         let value = self.annotation(ANN_PLATFORMS)?;
@@ -117,12 +135,21 @@ impl Closure {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Listing {
     pub name: String,
     pub kind: Kind,
     pub digest: Digest,
     pub size: u64,
     pub platforms: Vec<String>,
+    /// On an image, how many stored referrers point at it or at one of its platforms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub referrers: Option<usize>,
+    /// On a signature or referrer, the digest it is about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_type: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -430,7 +457,7 @@ impl Store {
                     .name
                     .split_once('/')
                     .is_some_and(|(_, without_host)| without_host == input),
-                Kind::File | Kind::Signature => false,
+                Kind::File | Kind::Signature | Kind::Referrer => false,
             })
             .collect();
         match matches.as_slice() {
@@ -449,33 +476,66 @@ impl Store {
     /// Removes an entry and any signature left without an image, then collects garbage.
     pub fn remove(&self, input: &str) -> Result<(Vec<String>, GcReport)> {
         let target = self.resolve(input)?;
-        let entries = self.entries()?;
-        let mut removed = vec![target.name.clone()];
-        if target.kind == Kind::Image {
-            let digest = target.descriptor.digest.as_str();
-            let still_signed = entries.iter().any(|e| {
-                e.kind == Kind::Image
-                    && e.name != target.name
-                    && e.descriptor.digest.as_str() == digest
-            });
-            if !still_signed {
-                removed.extend(
-                    entries
-                        .iter()
-                        .filter(|e| e.kind == Kind::Signature)
-                        .filter(|e| e.annotation(ANN_SUBJECT) == Some(digest))
-                        .map(|e| e.name.clone()),
-                );
-            }
-        }
+        let mut removed = self.remove_entries(std::slice::from_ref(&target.name))?;
+        removed.extend(self.prune_orphans()?);
+        Ok((removed, self.gc()?))
+    }
+
+    fn remove_entries(&self, names: &[String]) -> Result<Vec<String>> {
         let mut index = self.read_index()?;
         index.manifests.retain(|d| {
             d.annotations
                 .get(ANN_REF_NAME)
-                .is_none_or(|n| !removed.contains(n))
+                .is_none_or(|n| !names.contains(n))
         });
         self.write_index(&index)?;
-        Ok((removed, self.gc()?))
+        Ok(names.to_vec())
+    }
+
+    /// The manifests of an image entry that something can be about: the entry's own digest,
+    /// and for an index every entry of it the store keeps.
+    pub fn subjects(&self, image: &Entry) -> BTreeSet<Digest> {
+        let mut subjects = BTreeSet::from([image.descriptor.digest.clone()]);
+        if let Ok(Document::Index(index)) = self.read_document(&image.descriptor.digest) {
+            let kept = image.kept_platforms();
+            subjects.extend(
+                index
+                    .kept(kept.as_deref())
+                    .into_iter()
+                    .map(|c| c.digest.clone()),
+            );
+        }
+        subjects
+    }
+
+    /// Removes signatures and referrers whose subject is no longer held by an image entry
+    /// of the same repository. Their blobs go with the next garbage collection.
+    pub fn prune_orphans(&self) -> Result<Vec<String>> {
+        let entries = self.entries()?;
+        let mut held: BTreeSet<(String, String)> = BTreeSet::new();
+        for image in entries.iter().filter(|e| e.kind == Kind::Image) {
+            let Some(repository) = image.repository() else {
+                continue;
+            };
+            for subject in self.subjects(image) {
+                held.insert((repository.clone(), subject.to_string()));
+            }
+        }
+        let orphans: Vec<String> = entries
+            .iter()
+            .filter(|e| matches!(e.kind, Kind::Signature | Kind::Referrer))
+            .filter(|e| match (e.repository(), e.subject()) {
+                (Some(repository), Some(subject)) => {
+                    !held.contains(&(repository, subject.to_string()))
+                }
+                _ => false,
+            })
+            .map(|e| e.name.clone())
+            .collect();
+        if orphans.is_empty() {
+            return Ok(orphans);
+        }
+        self.remove_entries(&orphans)
     }
 
     /// Walks an entry's manifests and reports every blob it depends on.
@@ -579,8 +639,8 @@ impl Store {
     }
 
     pub fn list(&self) -> Result<Vec<Listing>> {
-        Ok(self
-            .entries()?
+        let entries = self.entries()?;
+        Ok(entries
             .iter()
             .map(|entry| Listing {
                 name: entry.name.clone(),
@@ -591,8 +651,26 @@ impl Store {
                     Kind::Image => self.platforms(entry),
                     _ => Vec::new(),
                 },
+                referrers: (entry.kind == Kind::Image)
+                    .then(|| self.referrers_of(entry, &entries).len()),
+                subject: entry.subject().map(str::to_string),
+                artifact_type: entry.descriptor.artifact_type.clone(),
             })
             .collect())
+    }
+
+    /// The referrer entries about an image entry or one of its kept manifests.
+    pub fn referrers_of<'a>(&self, image: &Entry, entries: &'a [Entry]) -> Vec<&'a Entry> {
+        let repository = image.repository();
+        let subjects = self.subjects(image);
+        entries
+            .iter()
+            .filter(|e| e.kind == Kind::Referrer && e.repository() == repository)
+            .filter(|e| {
+                e.subject()
+                    .is_some_and(|subject| subjects.iter().any(|s| s.as_str() == subject))
+            })
+            .collect()
     }
 
     /// Every blob reachable from the index, with the problems found on the way.
@@ -881,6 +959,7 @@ mod tests {
                 .iter()
                 .map(|l| blob(store, l, "application/vnd.oci.image.layer.v1.tar+gzip"))
                 .collect(),
+            subject: None,
             annotations: BTreeMap::new(),
         };
         blob(

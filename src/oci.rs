@@ -170,6 +170,9 @@ pub struct Manifest {
     pub config: Descriptor,
     #[serde(default, deserialize_with = "null_as_default")]
     pub layers: Vec<Descriptor>,
+    /// The manifest this one is about, which makes it a referrer of that manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<Descriptor>,
     #[serde(
         default,
         deserialize_with = "null_as_default",

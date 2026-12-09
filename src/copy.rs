@@ -1,12 +1,14 @@
 //! Pushing the store's content to another registry.
 
+use crate::digest::Digest;
 use crate::error::{Error, Result};
-use crate::oci::{Descriptor, Document};
+use crate::oci::{Descriptor, Document, Index, MEDIA_OCI_INDEX};
 use crate::reference::Reference;
+use crate::referrers;
 use crate::registry_client::{RegistryClient, Remote};
 use crate::report::Reporter;
 use crate::serve::registry::{served, Served};
-use crate::store::{Entry, Store};
+use crate::store::{Entry, Kind, Store};
 
 #[derive(Clone, Debug)]
 pub struct CopyOptions {
@@ -52,7 +54,10 @@ pub async fn copy(
 ) -> Result<CopyReport> {
     let (registry, prefix) = parse_destination(&options.to)?;
     let mut report = CopyReport::default();
-    for entry in store.entries()? {
+    // A referrer goes after everything else, so its subject is there before it arrives.
+    let mut entries = store.entries()?;
+    entries.sort_by_key(|entry| entry.kind == Kind::Referrer);
+    for entry in entries {
         let Some(Served {
             repository, tag, ..
         }) = served(&entry)
@@ -72,8 +77,12 @@ pub async fn copy(
             },
             plain_http: options.plain_http,
         };
+        let separator = if tag.is_some() { ':' } else { '@' };
         let identifier = tag.unwrap_or_else(|| entry.descriptor.digest.to_string());
-        let target = format!("{}/{}:{identifier}", remote.registry, remote.repository);
+        let target = format!(
+            "{}/{}{separator}{identifier}",
+            remote.registry, remote.repository
+        );
         match push_entry(store, client, &remote, &entry, &identifier, &mut report).await {
             Ok(()) => {
                 out.info(&format!("{} -> {target}", entry.name));
@@ -123,11 +132,12 @@ async fn push_entry(
             )
             .await?;
         }
-        return client
+        client
             .push_manifest(remote, identifier, &entry.descriptor.media_type, &top)
-            .await;
+            .await?;
+        return Ok(());
     }
-    push_manifest(
+    let acknowledged = push_manifest(
         store,
         client,
         remote,
@@ -136,7 +146,49 @@ async fn push_entry(
         identifier,
         report,
     )
-    .await
+    .await?;
+    if entry.kind == Kind::Referrer && !acknowledged {
+        list_under_fallback_tag(store, client, remote, entry).await?;
+    }
+    Ok(())
+}
+
+// A registry that does not acknowledge the subject has no referrers API. Clients then look
+// for the listing under the tag `sha256-<hex of the subject>`, so the referrer is added there.
+async fn list_under_fallback_tag(
+    store: &Store,
+    client: &RegistryClient,
+    remote: &Remote,
+    entry: &Entry,
+) -> Result<()> {
+    let Some(subject) = entry.subject().and_then(|s| Digest::parse(s).ok()) else {
+        return Ok(());
+    };
+    let tag = referrers::fallback_tag(&subject);
+    let mut index = match client.manifest(remote, &tag).await? {
+        None => Index::empty(),
+        Some(existing) => match Document::parse(&existing.bytes, &tag)? {
+            Document::Index(index) => index,
+            Document::Manifest(_) => {
+                return Err(Error::Unsupported(format!(
+                    "the destination has a tag {tag} that is not a referrers listing"
+                )))
+            }
+        },
+    };
+    if index
+        .manifests
+        .iter()
+        .any(|m| m.digest == entry.descriptor.digest)
+    {
+        return Ok(());
+    }
+    index.manifests.push(referrers::descriptor(store, entry)?);
+    let bytes = referrers::listing_bytes(&index)?;
+    client
+        .push_manifest(remote, &tag, MEDIA_OCI_INDEX, &bytes)
+        .await?;
+    Ok(())
 }
 
 async fn push_manifest(
@@ -147,7 +199,7 @@ async fn push_manifest(
     bytes: &[u8],
     identifier: &str,
     report: &mut CopyReport,
-) -> Result<()> {
+) -> Result<bool> {
     if let Document::Manifest(manifest) = Document::parse(bytes, descriptor.digest.as_str())? {
         for blob in std::iter::once(&manifest.config).chain(&manifest.layers) {
             if blob.is_foreign() && !store.has_blob(&blob.digest) {

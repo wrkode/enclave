@@ -42,14 +42,14 @@ Each top-level descriptor in `index.json` carries two annotations:
 | Annotation | Meaning |
 | --- | --- |
 | `org.opencontainers.image.ref.name` | The item's name, unique in the store. |
-| `dev.wrkode.enclave.kind` | `image`, `chart`, `file` or `signature`. |
+| `dev.wrkode.enclave.kind` | `image`, `chart`, `file`, `signature` or `referrer`. |
 
 and, depending on the kind:
 
 | Annotation | Meaning |
 | --- | --- |
 | `dev.wrkode.enclave.platforms` | The platform filter an image was added with, comma-separated. Absent when every platform is kept. |
-| `dev.wrkode.enclave.subject` | On a signature, the digest of the image it signs. |
+| `dev.wrkode.enclave.subject` | On a signature or referrer, the digest of the manifest it is about. |
 | `dev.wrkode.enclave.chart.name`, `dev.wrkode.enclave.chart.version` | On a chart, its name and its version as written in `Chart.yaml`. |
 
 Entries written by other tools have no kind annotation and are treated as images.
@@ -60,14 +60,16 @@ Entries written by other tools have no kind annotation and are treated as images
 | --- | --- | --- |
 | image | The fully qualified reference | `docker.io/library/busybox:1.36`, `ghcr.io/org/app@sha256:...` |
 | signature | The image repository with the signature tag | `registry.k8s.io/pause:sha256-<hex>.sig` |
+| referrer | The image repository with the referrer's own digest | `ghcr.io/org/app@sha256:...` |
 | chart | `<chart>:<version>` with `+` written as `_` | `podinfo:6.9.4`, `demo:1.2.3_build.5` |
 | file | A single flat file name | `rootfs.squashfs` |
 
 Image references are normalised the way container runtimes do it: a bare name belongs to
 Docker Hub's `library/` namespace, Docker Hub's host aliases fold into `docker.io`, and the
-tag defaults to `latest` when there is neither tag nor digest. The three name shapes cannot
-collide: an image name always has a slash, a chart name always has a colon and no slash, and
-a file name has neither.
+tag defaults to `latest` when there is neither tag nor digest. The name shapes of images,
+charts and files cannot collide: an image name always has a slash, a chart name always has a
+colon and no slash, and a file name has neither. Signatures and referrers are named like
+images, by a tag or a digest no image carries.
 
 File names are restricted to letters, digits and `. _ + -`, starting with a letter or digit,
 because they become file names on extraction and URL paths when served.
@@ -105,13 +107,41 @@ the index is an error, even when the index has entries without one.
 For a single manifest pulled with a filter, the platform is read from the image config and
 compared.
 
-### Signatures
+### Signatures and other referrers
 
-After an image is stored, the tag `sha256-<hex of the image digest>.sig` is looked up in the
-same repository. If it exists, that artifact is stored as its own entry of kind `signature`
-and served under the same tag, where a verifier pointed at the mirror will look for it. A
-missing signature is normal and silent; a failure to fetch one is a warning. Removing the
-last image with a given digest removes its signature too.
+Things that are about an image — signatures, attestations, bills of materials — are attached
+to it in one of two ways, and both are carried.
+
+**Referrers.** The current way is an artifact whose manifest has a `subject` field naming the
+image's digest. A registry lists them through the referrers API,
+`GET /v2/<name>/referrers/<digest>`; a registry without that API keeps the same listing as an
+image index under the tag `sha256-<hex of the digest>`, which clients maintain when they
+push. After an image is stored, enclave asks for the referrers of the image as a whole and of
+each platform manifest it keeps: the API first, and the tag when the API is not there. (A
+registry that does not have the API answers 404, or another client error for a path it does
+not know; refusals and server errors are reported instead.) Index entries without a platform
+are not asked about.
+
+Each listed manifest is fetched by digest, and stored only if it names that subject itself:
+a listing is a claim, the manifest is the fact. It becomes an entry of kind `referrer`, named
+by its repository and digest, with the subject recorded in an annotation. Its config and
+layers are stored like any other blobs. Lookup goes one level deep: referrers of referrers
+are not followed, and a referrer that is itself an index is skipped with a warning.
+
+**The older signature tag.** Signatures made before referrers existed are plain artifacts
+under the tag `sha256-<hex of the image digest>.sig`, with no `subject`. That tag is still
+looked up, for the image's top-level digest, and stored as an entry of kind `signature`
+served under the same tag.
+
+For both, nothing found is normal and silent, and a failure to fetch is a warning that does
+not fail the image. `--no-signatures`, or `signatures: false` in a manifest, skips both.
+
+Signatures and referrers belong to their subject. They are ordinary index entries, so
+archives carry them and `verify` checks them, and they are removed when no image entry of the
+same repository holds their subject any more: when the image is removed, or when its tag is
+added again and now names another digest. With a platform filter, the referrers of the index
+and of the kept platforms are stored, and those of the platforms left out are not. `list`
+counts referrers on the image's row and gives each its own entry in `-o json`.
 
 enclave does not verify signatures. It carries them so that the disconnected side can.
 
@@ -167,20 +197,28 @@ replaced, everything else is kept, and blobs already present are not rewritten.
 | `GET`, `HEAD /v2/<name>/manifests/<tag or digest>` | The stored bytes, with the recorded media type as `Content-Type` and `Docker-Content-Digest` |
 | `GET`, `HEAD /v2/<name>/blobs/<digest>` | The blob, with single-range `Range` support (`206`, `416`) |
 | `GET /v2/<name>/tags/list` | Tags, with `n` and `last` |
+| `GET`, `HEAD /v2/<name>/referrers/<digest>` | An image index listing the stored referrers of that digest, empty when there are none; `?artifactType=` filters it and is acknowledged with `OCI-Filters-Applied: artifactType` |
+| `GET`, `HEAD /v2/<name>/manifests/sha256-<hex>` | The same listing under the fallback tag, for clients that do not use the API; `404` when nothing refers to the digest |
 | `GET /v2/_catalog` | Repository names |
 | any other method | `405` with the `UNSUPPORTED` error document and `Allow: GET, HEAD` |
 
 Errors use the specification's JSON form with `NAME_UNKNOWN`, `MANIFEST_UNKNOWN`,
 `BLOB_UNKNOWN` and `DIGEST_INVALID`.
 
-A repository name maps to store entries as follows. Images and signatures are served under
-their repository path without the registry host, and also under the full name including the
+A repository name maps to store entries as follows. Images, signatures and referrers are
+served under their repository path without the registry host, and also under the full name including the
 host. When a request carries the `ns` parameter that containerd sends to mirrors, and several
 registries hold the same path, the entries from that registry are used. Charts are served
 under the chart name, and files under `files/<lowercased name>` with the tag `latest`.
 
 A manifest is served by digest only if it belongs to the repository in the request: the
 entry itself, or a platform manifest listed in its index and present in the store.
+
+Referrer listings are not stored. They are generated from the referrer entries of the
+repository on each request, ordered by digest, so the API, the fallback tag and a request for
+the listing by its own digest all return the same bytes. Each descriptor carries the
+referrer's `artifactType` (its config media type when it names none) and its manifest's
+annotations. The fallback tags do not appear in the tag list.
 
 A blob is served by digest to any repository name the store knows. The store is one trust
 domain: whoever can reach the server can pull everything in it.
@@ -258,5 +296,6 @@ all come from that stage.
 | `manifest` | The content manifest and `sync` |
 | `archive` | `save` and `load` |
 | `serve` | The registry and file servers |
+| `referrers` | Finding, storing and listing what refers to an image |
 | `extract`, `copy` | Writing content back out; pushing to another registry |
 | `main` | The command line |

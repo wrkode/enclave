@@ -125,6 +125,7 @@ pub fn record(store: &Store, name: &str, digest: Digest, size: u64) -> Result<Fi
         artifact_type: Some(ARTIFACT_FILE.to_string()),
         config: Descriptor::new(MEDIA_OCI_EMPTY, empty_digest, empty_size),
         layers: vec![layer],
+        subject: None,
         annotations: BTreeMap::new(),
     };
     let bytes = serde_json::to_vec(&manifest).map_err(|e| Error::json("file manifest", e))?;

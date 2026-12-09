@@ -83,6 +83,36 @@ fn set(headers: &mut HeaderMap, name: axum::http::HeaderName, value: &str) {
     }
 }
 
+/// Answers with a manifest that exists only in memory, such as a generated referrers listing.
+pub(crate) fn manifest_response(
+    bytes: Vec<u8>,
+    content_type: &str,
+    method: &Method,
+) -> Response<Body> {
+    let digest = Digest::of(&bytes);
+    let length = bytes.len();
+    let mut response = Response::new(if method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(bytes)
+    });
+    let headers = response.headers_mut();
+    set(headers, CONTENT_TYPE, content_type);
+    set(headers, CONTENT_LENGTH, &length.to_string());
+    set(headers, ETAG, &format!("\"{digest}\""));
+    if let Ok(value) = HeaderValue::from_str(digest.as_str()) {
+        headers.insert("docker-content-digest", value);
+    }
+    response
+}
+
+/// Writes one line per request to standard error when request logging is on.
+pub(crate) fn log_request(enabled: bool, method: &Method, target: &str, response: &Response<Body>) {
+    if enabled {
+        eprintln!("{method} {target} {}", response.status().as_u16());
+    }
+}
+
 /// Streams a blob, honouring a single `Range` and answering `HEAD` with headers alone.
 pub(crate) async fn blob_response(
     store: &Store,

@@ -157,19 +157,19 @@ The store lives in `./store` unless `--store <dir>` or `ENCLAVE_STORE` says othe
 
 | Command | What it does |
 | --- | --- |
-| `enclave add image <ref> [--platform os/arch[/variant]]... [--no-signatures] [--plain-http]` | Pulls an image by tag or digest. Keeps all platforms unless `--platform` is given; `x86_64` and `aarch64` are read as `amd64` and `arm64`. Also stores the image's cosign signature when one is published. |
+| `enclave add image <ref> [--platform os/arch[/variant]]... [--no-signatures] [--plain-http]` | Pulls an image by tag or digest. Keeps all platforms unless `--platform` is given; `x86_64` and `aarch64` are read as `amd64` and `arm64`. Also stores what refers to the image, such as its signatures; `--no-signatures` skips that. |
 | `enclave add chart <name> --repo <url> [--version v] [--add-images] [--platform ...]` | Fetches a chart from a classic repository (`https://...`) or a registry (`oci://...`). Without `--version`, takes the highest stable release. |
 | `enclave add file <path or url> [--name n]` | Stores a file under a flat name. |
 | `enclave sync -f manifest.yaml` | Adds everything a content manifest lists. |
-| `enclave list [-o json]` | Name, kind, digest, size and platforms of every item. |
+| `enclave list [-o json]` | Name, kind, digest, size and platforms of every item, and how many referrers an image has. |
 | `enclave remove <name>` | Removes an item and deletes the blobs nothing else uses. |
 | `enclave verify` | Re-hashes every blob and checks that every reference resolves. Exits non-zero on any problem. |
 | `enclave save -o <archive>` | Writes the whole store as one tar+zstd archive. |
 | `enclave load <archive>` | Merges an archive into the store. |
-| `enclave serve registry [--listen 0.0.0.0:5000]` | A read-only OCI registry over the store. |
-| `enclave serve files [--listen 0.0.0.0:8080]` | Files by name, charts as `<name>-<version>.tgz`, a Helm repository index at `/index.yaml`, and a plain listing at `/`. |
+| `enclave serve registry [--listen 0.0.0.0:5000] [--log-requests]` | A read-only OCI registry over the store. |
+| `enclave serve files [--listen 0.0.0.0:8080] [--log-requests]` | Files by name, charts as `<name>-<version>.tgz`, a Helm repository index at `/index.yaml`, and a plain listing at `/`. |
 | `enclave extract <name> -o <dir>` | Writes a stored file or chart back to disk. |
-| `enclave copy --to <host[:port][/prefix]> [--plain-http]` | Pushes everything to another registry. |
+| `enclave copy --to <host[:port][/prefix]> [--plain-http]` | Pushes everything to another registry, referrers after the images they are about. |
 
 `remove` and `extract` accept an item's full name as `list` prints it, an image the way you
 would pull it (`busybox:1.36`, `library/busybox:1.36`), or a chart name when only one version
@@ -198,7 +198,7 @@ spec:
   images:
     - ref: registry.k8s.io/pause:3.10
       platforms: [linux/amd64, linux/arm64]   # optional, default: all
-      signatures: true                        # optional, default: true
+      signatures: true                        # optional, default: true; false also skips referrers
     - ref: ghcr.io/org/app@sha256:...         # digests work too
   charts:
     - name: metrics-server
@@ -253,6 +253,29 @@ path (`<host>:5000/ghcr.io/org/app:v1`).
 
 Charts are served under their chart name, and files under `files/<lowercased name>:latest`.
 
+## Signatures and referrers
+
+A signature, an attestation or a bill of materials is attached to an image in a registry
+either as a *referrer* — an artifact that names the image as its subject, which is what
+cosign 3 writes — or, the older way, under the tag `sha256-<digest>.sig`. `enclave add image`
+fetches both kinds for the image and for each platform it keeps, whether the source registry
+has the referrers API or only the fallback tag `sha256-<digest>`.
+
+They travel with the image: `save` and `load` carry them, `verify` checks them, `remove`
+takes them away with the image, and `copy` pushes them, maintaining the fallback tag on a
+destination without the API. `list` shows the count on the image's row; `list -o json` has an
+entry for each, with its `subject` and `artifactType`.
+
+`serve registry` answers the referrers API and the fallback tag, so a signature is verified
+against the mirror exactly as against the original registry:
+
+```sh
+cosign verify --key cosign.pub <host>:5000/org/app@sha256:...
+```
+
+(with `--allow-http-registry` while the mirror speaks plain HTTP, and whatever transparency
+log options the signature was made with).
+
 ## Credentials and certificates
 
 Pulls are anonymous unless `~/.docker/config.json` (or `$DOCKER_CONFIG/config.json`) has an
@@ -272,9 +295,13 @@ repository signed by a private authority, add that authority to the system store
 - One writer at a time. The store is safe against interrupted writes, but two `add` commands
   running together can overwrite each other's `index.json` update.
 - Downloads are sequential and an interrupted blob download starts again from zero.
-- Signatures are stored and served, not verified. Only the `sha256-<digest>.sig` tag of the
-  image's top-level digest is looked up; signatures and attestations attached through the
-  referrers API are not fetched.
+- Signatures and other referrers are stored and served, not verified: enclave does not check
+  a signature against a key or a policy, it carries it so the site can.
+- Referrers are looked up when an image is added, one level deep, for the image and its kept
+  platform manifests. A signature made later is picked up by `add image` again, not by a
+  `sync` that finds the image already stored. Referrers that are themselves an index, and
+  referrers of charts, are not fetched. The older `.sig` tag is looked up for the image's
+  top-level digest only.
 - An image added with `--platform` keeps its original index, so its digest and signature stay
   valid. Only the image manifests and layers of the other platforms are left out; index
   entries that name no platform, such as build attestations, are all kept because container

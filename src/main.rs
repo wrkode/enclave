@@ -126,7 +126,7 @@ struct ImageArgs {
     /// Keep only this platform (os/arch[/variant]); repeat for several
     #[arg(long = "platform", value_name = "OS/ARCH")]
     platforms: Vec<String>,
-    /// Do not look for a cosign signature
+    /// Do not look for signatures or other referrers of the image
     #[arg(long)]
     no_signatures: bool,
     /// Reach the registry or repository without TLS
@@ -167,11 +167,17 @@ enum ServeCommand {
     Registry {
         #[arg(long, default_value = "0.0.0.0:5000")]
         listen: SocketAddr,
+        /// Write a line per request to standard error
+        #[arg(long)]
+        log_requests: bool,
     },
     /// Files by name and charts as <name>-<version>.tgz
     Files {
         #[arg(long, default_value = "0.0.0.0:8080")]
         listen: SocketAddr,
+        /// Write a line per request to standard error
+        #[arg(long)]
+        log_requests: bool,
     },
 }
 
@@ -233,17 +239,16 @@ async fn run(cli: Cli) -> Result<()> {
             let reference = Reference::parse(&reference)?;
             let outcome =
                 add_image(&store, &client()?, &reference, &fetch.options()?, &out).await?;
+            let mut extras = String::new();
+            if outcome.signature {
+                extras.push_str(", signature stored");
+            }
+            if outcome.referrers > 0 {
+                extras.push_str(&format!(", {} referrer(s) stored", outcome.referrers));
+            }
             println!(
-                "added {} {} ({} blob(s) fetched, {} already stored{})",
-                outcome.name,
-                outcome.digest,
-                outcome.fetched,
-                outcome.reused,
-                if outcome.signature {
-                    ", signature stored"
-                } else {
-                    ""
-                }
+                "added {} {} ({} blob(s) fetched, {} already stored{extras})",
+                outcome.name, outcome.digest, outcome.fetched, outcome.reused
             );
         }
         Command::Add(AddCommand::Chart {
@@ -364,10 +369,22 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Serve(command) => {
             let store = Store::open_existing(&root)?;
             let (listen, router, what) = match command {
-                ServeCommand::Registry { listen } => {
-                    (listen, serve::registry::router(store), "registry")
-                }
-                ServeCommand::Files { listen } => (listen, serve::files::router(store), "files"),
+                ServeCommand::Registry {
+                    listen,
+                    log_requests,
+                } => (
+                    listen,
+                    serve::registry::router_with(store, log_requests),
+                    "registry",
+                ),
+                ServeCommand::Files {
+                    listen,
+                    log_requests,
+                } => (
+                    listen,
+                    serve::files::router_with(store, log_requests),
+                    "files",
+                ),
             };
             let listener = serve::bind(listen).await?;
             let bound = listener
@@ -402,25 +419,34 @@ async fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
+// Referrers are counted on the image they are about instead of taking a row each;
+// `-o json` lists them all.
 fn print_table(listings: &[enclave::store::Listing]) {
-    let width = listings
+    let shown: Vec<&enclave::store::Listing> = listings
+        .iter()
+        .filter(|l| l.kind != enclave::store::Kind::Referrer)
+        .collect();
+    let width = shown
         .iter()
         .map(|l| l.name.len())
         .max()
         .unwrap_or(0)
         .max("NAME".len());
     println!(
-        "{:<width$}  {:<9}  {:<19}  {:>10}  PLATFORMS",
-        "NAME", "KIND", "DIGEST", "SIZE"
+        "{:<width$}  {:<9}  {:<19}  {:>10}  {:>9}  PLATFORMS",
+        "NAME", "KIND", "DIGEST", "SIZE", "REFERRERS"
     );
-    for listing in listings {
+    for listing in shown {
         let platforms = if listing.platforms.is_empty() {
             "-".to_string()
         } else {
             listing.platforms.join(",")
         };
+        let referrers = listing
+            .referrers
+            .map_or("-".to_string(), |count| count.to_string());
         println!(
-            "{:<width$}  {:<9}  {:<19}  {:>10}  {platforms}",
+            "{:<width$}  {:<9}  {:<19}  {:>10}  {referrers:>9}  {platforms}",
             listing.name,
             listing.kind.as_str(),
             &listing.digest.as_str()[..19],

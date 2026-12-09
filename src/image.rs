@@ -4,6 +4,7 @@ use crate::digest::Digest;
 use crate::error::{Error, Result};
 use crate::oci::{Descriptor, Document, Manifest, Platform, ANN_PLATFORMS, ANN_SUBJECT};
 use crate::reference::Reference;
+use crate::referrers::add_referrers;
 use crate::registry_client::{FetchedManifest, RegistryClient, Remote};
 use crate::report::Reporter;
 use crate::store::{Entry, Kind, Store};
@@ -36,6 +37,8 @@ pub struct ImageOutcome {
     pub fetched: usize,
     pub reused: usize,
     pub signature: bool,
+    /// How many referrers of the image and of its kept platforms were stored.
+    pub referrers: usize,
     /// True when nothing was requested from the network.
     pub already_present: bool,
 }
@@ -88,6 +91,7 @@ pub async fn add_image(
             fetched: 0,
             reused: 0,
             signature: false,
+            referrers: 0,
             already_present: true,
         });
     }
@@ -122,11 +126,21 @@ pub async fn add_image(
     }
     store.put_entry(&name, Kind::Image, descriptor)?;
 
-    let signature = if options.signatures {
-        add_signature(store, client, &remote, &top.digest, &mut counters, out).await
-    } else {
-        false
-    };
+    let mut signature = false;
+    let mut referrers = 0;
+    if options.signatures {
+        signature = add_signature(store, client, &remote, &top.digest, &mut counters, out).await;
+        let subjects = subjects(&top, &options.platforms)?;
+        let fetched = add_referrers(store, client, &remote, &subjects, out).await;
+        counters.fetched += fetched.blobs_fetched;
+        counters.reused += fetched.blobs_reused;
+        referrers = fetched.referrers;
+        if referrers > 0 {
+            out.info(&format!("  {referrers} referrer(s) stored"));
+        }
+    }
+    // A tag that moved leaves the signatures and referrers of its old digest without a subject.
+    store.prune_orphans()?;
 
     Ok(ImageOutcome {
         name,
@@ -134,8 +148,26 @@ pub async fn add_image(
         fetched: counters.fetched,
         reused: counters.reused,
         signature,
+        referrers,
         already_present: false,
     })
+}
+
+// What referrers are looked up for: the image as a whole and each platform manifest this
+// run keeps. Entries without a platform, such as attestations, are not asked about.
+fn subjects(top: &FetchedManifest, platforms: &[Platform]) -> Result<Vec<Digest>> {
+    let mut subjects = vec![top.digest.clone()];
+    if let Document::Index(index) = Document::parse(&top.bytes, top.digest.as_str())? {
+        let filter = (!platforms.is_empty()).then_some(platforms);
+        subjects.extend(
+            index
+                .kept(filter)
+                .into_iter()
+                .filter(|child| child.concrete_platform().is_some())
+                .map(|child| child.digest.clone()),
+        );
+    }
+    Ok(subjects)
 }
 
 // Adding another platform of the same image widens what is kept instead of narrowing it.
