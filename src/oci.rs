@@ -61,7 +61,7 @@ impl Platform {
         }
         Ok(Platform {
             os: parts[0].to_string(),
-            architecture: parts[1].to_string(),
+            architecture: oci_architecture(parts[1]).to_string(),
             variant: parts.get(2).map(|v| v.to_string()),
         })
     }
@@ -88,6 +88,16 @@ impl Platform {
     /// Attestation manifests in an index carry this placeholder instead of a real platform.
     pub fn is_unknown(&self) -> bool {
         self.os == "unknown" && self.architecture == "unknown"
+    }
+}
+
+// People type what `uname -m` prints; images are published under the OCI names.
+fn oci_architecture(name: &str) -> &str {
+    match name {
+        "x86_64" | "x86-64" => "amd64",
+        "aarch64" => "arm64",
+        "i386" => "386",
+        other => other,
     }
 }
 
@@ -300,6 +310,31 @@ mod tests {
         assert_eq!(p.variant.as_deref(), Some("v7"));
         assert_eq!(p.to_string(), "linux/arm/v7");
         assert_eq!(platform("linux/amd64").variant, None);
+    }
+
+    #[test]
+    fn machine_names_are_read_as_their_oci_architecture() {
+        assert_eq!(platform("linux/x86_64"), platform("linux/amd64"));
+        assert_eq!(platform("linux/aarch64"), platform("linux/arm64"));
+        assert_eq!(platform("linux/i386"), platform("linux/386"));
+        assert_eq!(platform("linux/aarch64/v8").to_string(), "linux/arm64/v8");
+        assert_eq!(platform("linux/riscv64").architecture, "riscv64");
+    }
+
+    // Nothing is chosen from the machine the tool runs on: both spellings of both
+    // architectures give the same filter on either of them.
+    #[test]
+    fn a_filter_selects_the_same_entries_on_any_host() {
+        for (typed, published) in [
+            ("linux/amd64", "linux/amd64"),
+            ("linux/x86_64", "linux/amd64"),
+            ("linux/arm64", "linux/arm64/v8"),
+            ("linux/aarch64", "linux/arm64"),
+        ] {
+            assert!(platform(typed).selects(&platform(published)), "{typed}");
+        }
+        assert!(!platform("linux/x86_64").selects(&platform("linux/arm64")));
+        assert!(!platform("linux/aarch64").selects(&platform("linux/amd64")));
     }
 
     #[test]

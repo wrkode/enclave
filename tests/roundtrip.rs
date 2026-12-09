@@ -623,3 +623,58 @@ async fn without_a_filter_every_attestation_is_kept() {
     assert_eq!(pulled.platforms(&entry), vec!["linux/amd64", "linux/arm64"]);
     assert_verified(&pulled);
 }
+
+// The store is built for other machines, so the architecture it runs on must not matter:
+// an image for the other architecture is stored, served and filtered like any other.
+#[tokio::test]
+async fn an_image_for_another_architecture_than_the_host_is_handled_alike() {
+    let foreign = match std::env::consts::ARCH {
+        "aarch64" => "linux/amd64",
+        _ => "linux/arm64",
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let source = new_store(dir.path(), "source");
+    let fixture = put_image(&source, SOURCE_IMAGE, 19);
+    let foreign_manifest = if foreign == "linux/amd64" {
+        &fixture.amd64
+    } else {
+        &fixture.arm64
+    };
+    let server = start(serve::registry::router(source.clone())).await;
+
+    // Unfiltered, every platform is kept, whichever one the host happens to be.
+    let everything = new_store(dir.path(), "everything");
+    let reference = local_ref(&server, "team/demo:1.0");
+    add_image(&everything, &client(), &reference, &plain_http(), &Silent)
+        .await
+        .unwrap();
+    let entry = everything.find(&reference.canonical()).unwrap().unwrap();
+    assert_eq!(
+        everything.platforms(&entry),
+        vec!["linux/amd64", "linux/arm64"]
+    );
+
+    // Filtered to the architecture this host is not, only that one is kept and served.
+    let only_foreign = new_store(dir.path(), "only-foreign");
+    let options = ImageOptions {
+        platforms: vec![Platform::parse(foreign).unwrap()],
+        ..plain_http()
+    };
+    add_image(&only_foreign, &client(), &reference, &options, &Silent)
+        .await
+        .unwrap();
+    let entry = only_foreign.find(&reference.canonical()).unwrap().unwrap();
+    assert_eq!(only_foreign.platforms(&entry), vec![foreign]);
+    assert!(only_foreign.has_blob(&foreign_manifest.digest));
+    assert_verified(&only_foreign);
+
+    let mirror = start(serve::registry::router(only_foreign.clone())).await;
+    let url = mirror.url(&format!(
+        "/v2/team/demo/manifests/{}",
+        foreign_manifest.digest
+    ));
+    let served = reqwest::get(url).await.unwrap();
+    assert_eq!(served.status().as_u16(), 200);
+    let body = served.bytes().await.unwrap();
+    assert_eq!(enclave::digest::Digest::of(&body), foreign_manifest.digest);
+}
