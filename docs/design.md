@@ -1,0 +1,230 @@
+# Design
+
+enclave is written from the public specifications it implements: the OCI image specification
+(including the image layout), the OCI distribution specification, the Helm chart repository
+and OCI chart conventions, and the cosign convention for storing signatures next to images.
+
+## The store
+
+The store is a directory in OCI image layout form:
+
+```
+store/
+  oci-layout               {"imageLayoutVersion":"1.0.0"}
+  index.json               one descriptor per stored item
+  blobs/sha256/<hex>       every manifest, config and layer, named by its digest
+  tmp/                     in-flight writes; created on demand, emptied by garbage collection
+```
+
+Everything is content-addressed, so content shared between items (a base layer, the same
+chart fetched twice) is stored once.
+
+### Writes
+
+A blob is written to a file under `tmp/`, hashed as it is written, flushed to disk, and only
+then renamed to `blobs/sha256/<hex>`. The rename happens only if the digest, and the size when
+one is known, match what the caller expected. A crash therefore leaves either a complete,
+verified blob or a stray temporary file, never a partial blob under a digest name.
+
+`index.json` is replaced the same way: written to a temporary file, flushed, renamed.
+
+Content goes in bottom-up: layers and configs first, then the manifest that refers to them,
+then the index entry. An entry in `index.json` therefore always points at complete content,
+unless files are later damaged or deleted, which `enclave verify` detects.
+
+There is no lock. The store assumes one writer at a time; readers (the servers, `list`,
+`verify`) need none and never write, so they work from read-only media.
+
+### Index entries
+
+Each top-level descriptor in `index.json` carries two annotations:
+
+| Annotation | Meaning |
+| --- | --- |
+| `org.opencontainers.image.ref.name` | The item's name, unique in the store. |
+| `dev.wrkode.enclave.kind` | `image`, `chart`, `file` or `signature`. |
+
+and, depending on the kind:
+
+| Annotation | Meaning |
+| --- | --- |
+| `dev.wrkode.enclave.platforms` | The platform filter an image was added with, comma-separated. Absent when every platform is kept. |
+| `dev.wrkode.enclave.subject` | On a signature, the digest of the image it signs. |
+| `dev.wrkode.enclave.chart.name`, `dev.wrkode.enclave.chart.version` | On a chart, its name and its version as written in `Chart.yaml`. |
+
+Entries written by other tools have no kind annotation and are treated as images.
+
+### Names
+
+| Kind | Name | Example |
+| --- | --- | --- |
+| image | The fully qualified reference | `docker.io/library/busybox:1.36`, `ghcr.io/org/app@sha256:...` |
+| signature | The image repository with the signature tag | `registry.k8s.io/pause:sha256-<hex>.sig` |
+| chart | `<chart>:<version>` with `+` written as `_` | `podinfo:6.9.4`, `demo:1.2.3_build.5` |
+| file | A single flat file name | `rootfs.squashfs` |
+
+Image references are normalised the way container runtimes do it: a bare name belongs to
+Docker Hub's `library/` namespace, Docker Hub's host aliases fold into `docker.io`, and the
+tag defaults to `latest` when there is neither tag nor digest. The three name shapes cannot
+collide: an image name always has a slash, a chart name always has a colon and no slash, and
+a file name has neither.
+
+File names are restricted to letters, digits and `. _ + -`, starting with a letter or digit,
+because they become file names on extraction and URL paths when served.
+
+## How each kind maps to OCI
+
+### Images
+
+The manifest the registry returns is stored byte for byte, so the image keeps its digest.
+Both OCI and Docker v2 schema 2 media types are accepted, for single manifests and for
+indexes (manifest lists).
+
+For an index, every platform manifest and its blobs are fetched, unless `--platform` narrows
+the selection. A narrowed image still stores the original index unchanged and records the
+filter in the `dev.wrkode.enclave.platforms` annotation of its entry. The digest by which
+the image is known, and any signature over it, stay valid. Platforms outside the filter are
+simply absent, and `verify`, `save` and the registry server treat them as such. Adding the
+same image again with another platform widens the filter.
+
+For a single manifest pulled with a filter, the platform is read from the image config and
+compared.
+
+### Signatures
+
+After an image is stored, the tag `sha256-<hex of the image digest>.sig` is looked up in the
+same repository. If it exists, that artifact is stored as its own entry of kind `signature`
+and served under the same tag, where a verifier pointed at the mirror will look for it. A
+missing signature is normal and silent; a failure to fetch one is a warning. Removing the
+last image with a given digest removes its signature too.
+
+enclave does not verify signatures. It carries them so that the disconnected side can.
+
+### Charts
+
+A chart is an OCI artifact with Helm's media types:
+
+- config: `application/vnd.cncf.helm.config.v1+json`, the content of `Chart.yaml` as JSON
+- layer: `application/vnd.cncf.helm.chart.content.v1.tar+gzip`, the packaged chart
+
+A chart pulled from a registry keeps its manifest byte for byte. A chart downloaded from a
+classic repository is wrapped in a manifest built here, with no timestamps, so the same
+archive always produces the same digest. When the repository index lists a digest for the
+archive, the download is checked against it.
+
+### Files
+
+A file is an OCI artifact with `artifactType` `application/vnd.wrkode.enclave.file.v1`, the
+empty config (`application/vnd.oci.empty.v1+json`), and one layer of media type
+`application/vnd.wrkode.enclave.file.layer.v1` holding the bytes as they are, annotated with
+`org.opencontainers.image.title`.
+
+## The archive
+
+`enclave save` writes a tar stream compressed with zstd, containing `oci-layout`,
+`index.json`, and every blob reachable from the index, in digest order. Ownership, mode and
+modification time are fixed, so saving an unchanged store twice gives identical bytes. A store
+with missing blobs is not archived. The archive is written under a temporary name and renamed
+when complete.
+
+`enclave load` treats the archive as untrusted input:
+
+- Members are matched against an allow-list: `oci-layout`, `index.json`,
+  `blobs/sha256/<64 hex digits>`, and the two directories. Anything else fails the load —
+  including absolute paths, `..`, links, devices, and files outside the layout. No path from
+  the archive is ever joined onto the store directory; a blob's location is computed from its
+  parsed digest.
+- Each blob is hashed while it is written and is kept only if the digest matches its name.
+- The incoming `index.json` is merged only after every entry in it is complete in the store.
+  Until then nothing refers to the new blobs, so a failed load can be cleaned up with a
+  garbage collection.
+
+Loading into a store that already has content merges: entries with the same name are
+replaced, everything else is kept, and blobs already present are not rewritten.
+
+## The registry server
+
+`enclave serve registry` implements the pull side of the distribution API:
+
+| Request | Answer |
+| --- | --- |
+| `GET /v2/` | `200`, with `Docker-Distribution-API-Version: registry/2.0` |
+| `GET`, `HEAD /v2/<name>/manifests/<tag or digest>` | The stored bytes, with the recorded media type as `Content-Type` and `Docker-Content-Digest` |
+| `GET`, `HEAD /v2/<name>/blobs/<digest>` | The blob, with single-range `Range` support (`206`, `416`) |
+| `GET /v2/<name>/tags/list` | Tags, with `n` and `last` |
+| `GET /v2/_catalog` | Repository names |
+| any other method | `405` with the `UNSUPPORTED` error document and `Allow: GET, HEAD` |
+
+Errors use the specification's JSON form with `NAME_UNKNOWN`, `MANIFEST_UNKNOWN`,
+`BLOB_UNKNOWN` and `DIGEST_INVALID`.
+
+A repository name maps to store entries as follows. Images and signatures are served under
+their repository path without the registry host, and also under the full name including the
+host. When a request carries the `ns` parameter that containerd sends to mirrors, and several
+registries hold the same path, the entries from that registry are used. Charts are served
+under the chart name, and files under `files/<lowercased name>` with the tag `latest`.
+
+A manifest is served by digest only if it belongs to the repository in the request: the
+entry itself, or a platform manifest listed in its index and present in the store.
+
+A blob is served by digest to any repository name the store knows. The store is one trust
+domain: whoever can reach the server can pull everything in it.
+
+`index.json` is read on each request, so content added while the server runs is served
+without a restart.
+
+## The file server
+
+`enclave serve files` builds a catalogue from the index — each stored file under its name,
+each chart as `<name>-<version>.tgz` — and answers a request by looking the requested name up
+in that catalogue. A request path is never turned into a file system path. `GET /` lists the
+catalogue as `name<TAB>size<TAB>digest` lines, and `GET /index.yaml` is a Helm repository
+index over the stored charts, so the server can be used with `helm pull --repo`.
+
+## Security notes
+
+- **Digest verification.** Every blob entering the store, from a registry, a download, a
+  local file or an archive, is hashed while written. Manifests fetched by digest must hash to
+  that digest; manifests fetched by tag are checked against the digest the registry reports.
+  Layer and config downloads are checked against the digest and the size in their manifest.
+  `enclave verify` re-hashes everything on demand, and `extract` verifies on the way out.
+- **Path traversal.** Digests are parsed into a type that only admits `sha256:` followed by
+  64 lowercase hex digits, and blob paths are built from that type alone. Archive members go
+  through an allow-list. File and chart names are validated when added and again when
+  extracted or served, because a loaded archive supplies its own `index.json`.
+- **Read-only serving.** Both servers answer only `GET` and `HEAD`; every other method gets
+  `405`. They open the store without creating or writing anything, so it can be mounted
+  read-only.
+- **Credentials.** They are read from the Docker client configuration's `auths` section
+  only. The types holding them print as `<redacted>`, the authorization header is marked
+  sensitive, a credential is sent to the registry it belongs to or the token endpoint that
+  registry names, and that endpoint must be HTTPS unless the registry itself was reached with
+  `--plain-http`. URLs are stripped of user information and query strings before they appear
+  in an error message.
+- **Transport.** HTTPS with certificate verification against the bundled web PKI roots is the
+  default for everything fetched. Plain HTTP must be asked for per command or per manifest
+  item.
+- **Bounded parsing.** Documents that arrive from outside and are parsed in memory —
+  manifests, image configs, token responses, tag lists, chart repository indexes, `Chart.yaml`,
+  and the index inside an archive — are read with a size limit. Blobs are streamed to disk
+  and never held in memory.
+- **Running helm.** `--add-images` runs `helm template` on the chart archive. That renders
+  templates and does not contact a cluster; it has a time limit, and its failure only reduces
+  what is discovered.
+
+What it does not do: authenticate clients of the servers, terminate TLS, verify signatures,
+or protect against someone with write access to the store directory.
+
+## Code layout
+
+| Module | Role |
+| --- | --- |
+| `digest`, `oci`, `reference` | Digests, manifest and descriptor types, reference parsing |
+| `store` | The image layout: blobs, index entries, closure, garbage collection, verify |
+| `credentials`, `registry_client` | Docker configuration credentials; the distribution API client |
+| `image`, `chart`, `file` | Adding each kind of content |
+| `manifest` | The content manifest and `sync` |
+| `archive` | `save` and `load` |
+| `serve` | The registry and file servers |
+| `extract`, `copy` | Writing content back out; pushing to another registry |
+| `main` | The command line |

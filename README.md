@@ -1,0 +1,232 @@
+# enclave
+
+enclave packages everything a disconnected or air-gapped site needs — container images, Helm
+charts and plain files — into one content store, moves that store as a single archive, and
+serves it where there is no network: as a read-only container registry and as a file server.
+
+It is one self-contained binary with no runtime dependencies, meant to be small enough to
+embed in an operating system image for an edge node.
+
+This is version 0.1. The store format is the OCI image layout, so other OCI tools can read it,
+but the command line and the manifest format may still change.
+
+## How it fits together
+
+```
+connected side                              disconnected side
+--------------                              -----------------
+enclave add / sync  ->  store  ->  enclave save  ->  site.tar.zst
+                                                          |
+                                         (USB stick, data diode, OS image)
+                                                          |
+                                   enclave load  ->  store  ->  enclave serve registry
+                                                            ->  enclave serve files
+```
+
+## Build
+
+With a Rust toolchain:
+
+```sh
+cargo build --release          # target/release/enclave
+```
+
+Without one, `hack/cargo.sh` runs cargo in the official Rust container and keeps the crate
+cache and build output in Docker volumes (`enclave-cargo`, `enclave-rustup`,
+`enclave-target`), so only `Cargo.lock` is written into the source tree:
+
+```sh
+hack/cargo.sh build --release
+hack/cargo.sh test
+```
+
+The binary it produces is a Linux binary inside the `enclave-target` volume. To pick up a
+newer toolchain image, remove the `enclave-rustup` volume.
+
+TLS is pure Rust (rustls), so there is no OpenSSL to link and a static build works:
+
+```sh
+rustup target add aarch64-unknown-linux-musl     # or x86_64-unknown-linux-musl
+cargo build --release --target aarch64-unknown-linux-musl
+```
+
+The musl build needs a musl C compiler (`musl-tools` on Debian) for the bundled zstd and
+the TLS crypto.
+
+## A two-minute walkthrough
+
+On a machine with network access:
+
+```sh
+# Images: every platform by default, or only the ones you name.
+enclave add image registry.k8s.io/pause:3.10
+enclave add image busybox:1.36 --platform linux/arm64 --platform linux/amd64
+
+# Charts: from a classic repository or from a registry.
+enclave add chart metrics-server --repo https://kubernetes-sigs.github.io/metrics-server/
+enclave add chart podinfo --repo oci://ghcr.io/stefanprodan/charts --version 6.9.4 --add-images
+
+# Files: a local path or a URL.
+enclave add file ./install.sh
+enclave add file https://example.com/downloads/rootfs.squashfs --name rootfs.squashfs
+
+enclave list
+enclave verify
+enclave save -o site.tar.zst
+```
+
+Carry `site.tar.zst` across. On the disconnected side:
+
+```sh
+enclave load site.tar.zst
+enclave serve registry --listen 0.0.0.0:5000 &
+enclave serve files --listen 0.0.0.0:8080 &
+
+docker pull localhost:5000/library/busybox:1.36
+helm pull oci://localhost:5000/podinfo --plain-http
+helm pull metrics-server --repo http://localhost:8080
+curl -O http://localhost:8080/install.sh
+```
+
+The store lives in `./store` unless `--store <dir>` or `ENCLAVE_STORE` says otherwise.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `enclave add image <ref> [--platform os/arch[/variant]]... [--no-signatures] [--plain-http]` | Pulls an image by tag or digest. Keeps all platforms unless `--platform` is given. Also stores the image's cosign signature when one is published. |
+| `enclave add chart <name> --repo <url> [--version v] [--add-images] [--platform ...]` | Fetches a chart from a classic repository (`https://...`) or a registry (`oci://...`). Without `--version`, takes the highest stable release. |
+| `enclave add file <path or url> [--name n]` | Stores a file under a flat name. |
+| `enclave sync -f manifest.yaml` | Adds everything a content manifest lists. |
+| `enclave list [-o json]` | Name, kind, digest, size and platforms of every item. |
+| `enclave remove <name>` | Removes an item and deletes the blobs nothing else uses. |
+| `enclave verify` | Re-hashes every blob and checks that every reference resolves. Exits non-zero on any problem. |
+| `enclave save -o <archive>` | Writes the whole store as one tar+zstd archive. |
+| `enclave load <archive>` | Merges an archive into the store. |
+| `enclave serve registry [--listen 0.0.0.0:5000]` | A read-only OCI registry over the store. |
+| `enclave serve files [--listen 0.0.0.0:8080]` | Files by name, charts as `<name>-<version>.tgz`, a Helm repository index at `/index.yaml`, and a plain listing at `/`. |
+| `enclave extract <name> -o <dir>` | Writes a stored file or chart back to disk. |
+| `enclave copy --to <host[:port][/prefix]> [--plain-http]` | Pushes everything to another registry. |
+
+`remove` and `extract` accept an item's full name as `list` prints it, an image the way you
+would pull it (`busybox:1.36`, `library/busybox:1.36`), or a chart name when only one version
+is stored.
+
+### Finding a chart's images
+
+`--add-images` adds the images a chart deploys. It reads the `helm.sh/images` annotation in
+`Chart.yaml`, and, when a `helm` binary is on `PATH`, also runs `helm template` on the chart
+with its default values and collects every `image:` in the rendered manifests. Without helm it
+says that only the annotation was used. Images that only appear with non-default values are
+not found either way; list those in the manifest.
+
+## The content manifest
+
+`enclave sync -f site.yaml` brings the store up to what the file lists. It is idempotent:
+items already in the store, complete, are not fetched again, so a second run needs no network.
+One failing item is reported and does not stop the rest.
+
+```yaml
+apiVersion: enclave.wrkode.dev/v1alpha1
+kind: ContentManifest
+metadata:
+  name: site-a                      # optional
+spec:
+  images:
+    - ref: registry.k8s.io/pause:3.10
+      platforms: [linux/amd64, linux/arm64]   # optional, default: all
+      signatures: true                        # optional, default: true
+    - ref: ghcr.io/org/app@sha256:...         # digests work too
+  charts:
+    - name: metrics-server
+      repo: https://kubernetes-sigs.github.io/metrics-server/
+      version: 3.14.0                         # optional, default: highest stable
+    - name: podinfo
+      repo: oci://ghcr.io/stefanprodan/charts
+      addImages: true                         # optional, default: false
+      platforms: [linux/arm64]                # for the images addImages finds
+  files:
+    - path: ./bin/install.sh                  # relative to the manifest
+      name: install.sh                        # optional, default: last path segment
+    - url: https://example.com/downloads/rootfs.squashfs
+```
+
+Every item also takes `plainHttp: true` for sources without TLS. Unknown fields are errors,
+and the whole file is checked before anything is fetched.
+
+## Serving images to a cluster
+
+Images are served under their repository path, without the registry they came from:
+
+| Added as | Pull as |
+| --- | --- |
+| `docker.io/library/busybox:1.36` | `<host>:5000/library/busybox:1.36` |
+| `registry.k8s.io/pause:3.10` | `<host>:5000/pause:3.10` |
+| `ghcr.io/org/app:v1` | `<host>:5000/org/app:v1` |
+
+That is the shape a registry mirror is asked for, so workloads keep their original image
+names. For containerd, with `config_path = "/etc/containerd/certs.d"` set in its registry
+configuration, add one file per upstream registry:
+
+```toml
+# /etc/containerd/certs.d/docker.io/hosts.toml
+server = "https://registry-1.docker.io"
+
+[host."http://10.0.0.10:5000"]
+  capabilities = ["pull", "resolve"]
+```
+
+or one catch-all for every registry:
+
+```toml
+# /etc/containerd/certs.d/_default/hosts.toml
+[host."http://10.0.0.10:5000"]
+  capabilities = ["pull", "resolve"]
+```
+
+containerd adds `?ns=<original registry>` to each request. When two registries hold an image
+with the same path, enclave uses that to pick the right one. The full name also works as a
+path (`<host>:5000/ghcr.io/org/app:v1`).
+
+Charts are served under their chart name, and files under `files/<lowercased name>:latest`.
+
+## Credentials
+
+Pulls are anonymous unless `~/.docker/config.json` (or `$DOCKER_CONFIG/config.json`) has an
+entry for the registry under `auths`, as `docker login` writes it when no credential helper is
+configured. Credentials are sent only to that registry or to the token endpoint it names, and
+are never printed.
+
+## Limits of this version
+
+- The servers speak plain HTTP and do no authentication. Run them on a trusted network, or
+  behind something that terminates TLS.
+- One writer at a time. The store is safe against interrupted writes, but two `add` commands
+  running together can overwrite each other's `index.json` update.
+- Downloads are sequential and an interrupted blob download starts again from zero.
+- Signatures are stored and served, not verified. Only the `sha256-<digest>.sig` tag of the
+  image's top-level digest is looked up; signatures and attestations attached through the
+  referrers API are not fetched.
+- An image added with `--platform` keeps its original index, so its digest and signature stay
+  valid, but `copy` cannot push it to a registry that insists on every platform being present.
+- Credential helpers (`credsStore`, `credHelpers`) and identity tokens are not supported.
+- Docker schema 1 manifests are not supported. Layers hosted outside the registry
+  (foreign layers) are skipped with a warning.
+- `extract` writes files and charts; unpacking an image to a directory is not implemented.
+- `sync` only adds. It does not remove items that are no longer listed.
+
+## Development
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+The integration tests start enclave's own servers on loopback ports and need no internet.
+One test runs a real `helm template` and skips itself when helm is not installed.
+`docs/design.md` describes the store layout and the security properties.
+
+## Licence
+
+Apache-2.0. See `LICENSE`.

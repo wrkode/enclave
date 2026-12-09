@@ -1,7 +1,6 @@
 #!/bin/sh
 # Runs cargo in the official Rust container, for machines without a local toolchain.
-# Named volumes keep the crate cache, the toolchain components and the build output
-# between runs, so nothing but Cargo.lock is written into the source tree.
+# Docker volumes hold the crate cache, toolchain and build output, not the source tree.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
