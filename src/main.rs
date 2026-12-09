@@ -1,0 +1,438 @@
+//! The `enclave` command line: argument parsing and output around the library.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+use enclave::chart::{add_chart, ChartOptions};
+use enclave::copy::{copy, CopyOptions};
+use enclave::credentials::Credentials;
+use enclave::file::{add_file, FileOptions};
+use enclave::image::{add_image, ImageOptions};
+use enclave::manifest::{sync, ContentManifest};
+use enclave::oci::Platform;
+use enclave::reference::Reference;
+use enclave::registry_client::RegistryClient;
+use enclave::report::{Reporter, Stderr};
+use enclave::store::Store;
+use enclave::{archive, extract, serve, Error, Result};
+
+/// Package images, charts and files for sites without a network, and serve them there.
+#[derive(Parser)]
+#[command(name = "enclave", version, about)]
+struct Cli {
+    /// Directory of the content store
+    #[arg(long, global = true, env = "ENCLAVE_STORE", default_value = "./store")]
+    store: PathBuf,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Add an image, a chart or a file to the store
+    #[command(subcommand)]
+    Add(AddCommand),
+    /// Add everything listed in a content manifest
+    Sync {
+        /// Path of the manifest
+        #[arg(short = 'f', long = "file")]
+        file: PathBuf,
+        #[command(flatten)]
+        helm: HelmArgs,
+    },
+    /// List what the store holds
+    List {
+        #[arg(short, long, value_enum, default_value_t = Output::Table)]
+        output: Output,
+    },
+    /// Remove an item and delete the blobs nothing else uses
+    Remove { name: String },
+    /// Re-hash every blob and check every reference
+    Verify,
+    /// Write the whole store to one archive
+    Save {
+        /// Archive to write, for example site.tar.zst
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Merge an archive into the store
+    Load { archive: PathBuf },
+    /// Serve the store over HTTP, read-only
+    #[command(subcommand)]
+    Serve(ServeCommand),
+    /// Write a stored file or chart to a directory
+    Extract {
+        name: String,
+        /// Directory to write into
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Push everything in the store to another registry
+    Copy {
+        /// Destination as host[:port][/prefix]
+        #[arg(long)]
+        to: String,
+        /// Reach the destination without TLS
+        #[arg(long)]
+        plain_http: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AddCommand {
+    /// Pull an image from a registry
+    Image {
+        /// For example registry.k8s.io/pause:3.10
+        reference: String,
+        #[command(flatten)]
+        fetch: ImageArgs,
+    },
+    /// Fetch a Helm chart from a classic repository or a registry
+    Chart {
+        name: String,
+        /// Repository URL: https://... or oci://host/path
+        #[arg(long)]
+        repo: String,
+        /// Chart version; the latest stable release when omitted
+        #[arg(long)]
+        version: Option<String>,
+        /// Also add the images the chart deploys
+        #[arg(long)]
+        add_images: bool,
+        #[command(flatten)]
+        fetch: ImageArgs,
+        #[command(flatten)]
+        helm: HelmArgs,
+    },
+    /// Store a local file or a download
+    File {
+        /// A path or an http(s) URL
+        source: String,
+        /// Name to store it under; the last path segment when omitted
+        #[arg(long)]
+        name: Option<String>,
+        /// Allow a URL without TLS
+        #[arg(long)]
+        plain_http: bool,
+    },
+}
+
+#[derive(Args)]
+struct ImageArgs {
+    /// Keep only this platform (os/arch[/variant]); repeat for several
+    #[arg(long = "platform", value_name = "OS/ARCH")]
+    platforms: Vec<String>,
+    /// Do not look for a cosign signature
+    #[arg(long)]
+    no_signatures: bool,
+    /// Reach the registry or repository without TLS
+    #[arg(long)]
+    plain_http: bool,
+}
+
+impl ImageArgs {
+    fn options(&self) -> Result<ImageOptions> {
+        Ok(ImageOptions {
+            platforms: self
+                .platforms
+                .iter()
+                .map(|p| Platform::parse(p))
+                .collect::<Result<_>>()?,
+            signatures: !self.no_signatures,
+            plain_http: self.plain_http,
+            skip_if_present: false,
+        })
+    }
+}
+
+#[derive(Args)]
+struct HelmArgs {
+    /// Program run as `helm template` to find a chart's images
+    #[arg(
+        long = "helm",
+        env = "ENCLAVE_HELM",
+        default_value = "helm",
+        hide = true
+    )]
+    helm: PathBuf,
+}
+
+#[derive(Subcommand)]
+enum ServeCommand {
+    /// A read-only OCI registry
+    Registry {
+        #[arg(long, default_value = "0.0.0.0:5000")]
+        listen: SocketAddr,
+    },
+    /// Files by name and charts as <name>-<version>.tgz
+    Files {
+        #[arg(long, default_value = "0.0.0.0:8080")]
+        listen: SocketAddr,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Output {
+    Table,
+    Json,
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn client() -> Result<RegistryClient> {
+    RegistryClient::new(Credentials::from_default_location()?)
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| Error::Other(format!("the operation was interrupted: {e}")))?
+}
+
+fn failures(failed: &[(String, String)]) -> Result<()> {
+    if failed.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Partial {
+        count: failed.len(),
+        summary: failed
+            .iter()
+            .map(|(name, reason)| format!("{name} ({reason})"))
+            .collect::<Vec<_>>()
+            .join("; "),
+    })
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    let out = Stderr;
+    let root = cli.store;
+    match cli.command {
+        Command::Add(AddCommand::Image { reference, fetch }) => {
+            let store = Store::open(&root)?;
+            let reference = Reference::parse(&reference)?;
+            let outcome =
+                add_image(&store, &client()?, &reference, &fetch.options()?, &out).await?;
+            println!(
+                "added {} {} ({} blob(s) fetched, {} already stored{})",
+                outcome.name,
+                outcome.digest,
+                outcome.fetched,
+                outcome.reused,
+                if outcome.signature {
+                    ", signature stored"
+                } else {
+                    ""
+                }
+            );
+        }
+        Command::Add(AddCommand::Chart {
+            name,
+            repo,
+            version,
+            add_images,
+            fetch,
+            helm,
+        }) => {
+            let store = Store::open(&root)?;
+            let mut options = ChartOptions::new(&repo);
+            options.version = version;
+            options.add_images = add_images;
+            options.plain_http = fetch.plain_http;
+            options.helm = helm.helm;
+            options.image = ImageOptions {
+                skip_if_present: true,
+                ..fetch.options()?
+            };
+            let outcome = add_chart(&store, &client()?, &name, &options, &out).await?;
+            println!("added {} {}", outcome.name, outcome.digest);
+            for image in &outcome.images {
+                println!("added {image}");
+            }
+            failures(&outcome.image_failures)?;
+        }
+        Command::Add(AddCommand::File {
+            source,
+            name,
+            plain_http,
+        }) => {
+            let store = Store::open(&root)?;
+            let options = FileOptions {
+                name,
+                plain_http,
+                skip_if_present: false,
+            };
+            let outcome = add_file(&store, &client()?, &source, &options).await?;
+            println!(
+                "added {} {} ({} bytes)",
+                outcome.name, outcome.digest, outcome.size
+            );
+        }
+        Command::Sync { file, helm } => {
+            let manifest = ContentManifest::load(&file)?;
+            let store = Store::open(&root)?;
+            let base_dir = file.parent().unwrap_or(Path::new("."));
+            let report = sync(&store, &client()?, &manifest, base_dir, &helm.helm, &out).await?;
+            for name in &report.added {
+                println!("added    {name}");
+            }
+            for name in &report.present {
+                println!("present  {name}");
+            }
+            for (name, reason) in &report.failed {
+                println!("failed   {name}: {reason}");
+            }
+            failures(&report.failed)?;
+        }
+        Command::List { output } => {
+            let listings = Store::open_existing(&root)?.list()?;
+            match output {
+                Output::Json => {
+                    let json = serde_json::to_string_pretty(&listings)
+                        .map_err(|e| Error::Other(e.to_string()))?;
+                    println!("{json}");
+                }
+                Output::Table => print_table(&listings),
+            }
+        }
+        Command::Remove { name } => {
+            let store = Store::open_existing(&root)?;
+            let (removed, gc) = store.remove(&name)?;
+            for name in removed {
+                println!("removed {name}");
+            }
+            println!("{} blob(s) deleted, {} freed", gc.removed, human(gc.freed));
+        }
+        Command::Verify => {
+            let store = Store::open_existing(&root)?;
+            let report = blocking(move || store.verify()).await?;
+            for problem in &report.problems {
+                println!("problem: {problem}");
+            }
+            println!(
+                "{} item(s), {} blob(s), {} checked, {} unreferenced blob(s), {} problem(s)",
+                report.entries,
+                report.blobs,
+                human(report.bytes),
+                report.unreferenced,
+                report.problems.len()
+            );
+            if !report.problems.is_empty() {
+                return Err(Error::Other("the store failed verification".to_string()));
+            }
+        }
+        Command::Save { output } => {
+            let store = Store::open_existing(&root)?;
+            let target = output.clone();
+            let report = blocking(move || archive::save(&store, &target)).await?;
+            println!(
+                "saved {} item(s), {} blob(s), {} to {}",
+                report.entries,
+                report.blobs,
+                human(report.bytes),
+                output.display()
+            );
+        }
+        Command::Load { archive } => {
+            let store = Store::open(&root)?;
+            let report = blocking(move || archive::load(&store, &archive)).await?;
+            println!(
+                "loaded {} item(s): {} blob(s) added, {} already stored",
+                report.entries, report.blobs_added, report.blobs_present
+            );
+        }
+        Command::Serve(command) => {
+            let store = Store::open_existing(&root)?;
+            let (listen, router, what) = match command {
+                ServeCommand::Registry { listen } => {
+                    (listen, serve::registry::router(store), "registry")
+                }
+                ServeCommand::Files { listen } => (listen, serve::files::router(store), "files"),
+            };
+            let listener = serve::bind(listen).await?;
+            let bound = listener
+                .local_addr()
+                .map_err(|e| Error::io("reading the listening address", e))?;
+            out.info(&format!(
+                "serving {what} from {} on http://{bound} (read-only)",
+                root.display()
+            ));
+            serve::run(listener, router, serve::shutdown_signal()).await?;
+        }
+        Command::Extract { name, output } => {
+            let store = Store::open_existing(&root)?;
+            let written = blocking(move || extract::extract(&store, &name, &output)).await?;
+            println!("wrote {}", written.display());
+        }
+        Command::Copy { to, plain_http } => {
+            let store = Store::open_existing(&root)?;
+            let options = CopyOptions { to, plain_http };
+            let report = copy(&store, &client()?, &options, &out).await?;
+            println!(
+                "pushed {} item(s), {} blob(s) uploaded, {} already there, {} skipped",
+                report.pushed.len(),
+                report.blobs_uploaded,
+                report.blobs_present,
+                report.skipped.len()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn print_table(listings: &[enclave::store::Listing]) {
+    let width = listings
+        .iter()
+        .map(|l| l.name.len())
+        .max()
+        .unwrap_or(0)
+        .max("NAME".len());
+    println!(
+        "{:<width$}  {:<9}  {:<19}  {:>10}  PLATFORMS",
+        "NAME", "KIND", "DIGEST", "SIZE"
+    );
+    for listing in listings {
+        let platforms = if listing.platforms.is_empty() {
+            "-".to_string()
+        } else {
+            listing.platforms.join(",")
+        };
+        println!(
+            "{:<width$}  {:<9}  {:<19}  {:>10}  {platforms}",
+            listing.name,
+            listing.kind.as_str(),
+            &listing.digest.as_str()[..19],
+            human(listing.size),
+        );
+    }
+}
+
+fn human(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}

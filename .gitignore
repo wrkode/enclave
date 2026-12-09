@@ -1,0 +1,5 @@
+/target
+/store
+*.tar.zst
+*.partial
+.DS_Store
