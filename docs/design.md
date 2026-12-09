@@ -213,9 +213,10 @@ index over the stored charts, so the server can be used with `helm pull --repo`.
   registry names, and that endpoint must be HTTPS unless the registry itself was reached with
   `--plain-http`. URLs are stripped of user information and query strings before they appear
   in an error message.
-- **Transport.** HTTPS with certificate verification against the bundled web PKI roots is the
-  default for everything fetched. Plain HTTP must be asked for per command or per manifest
-  item.
+- **Transport.** HTTPS with certificate verification is the default for everything fetched.
+  Trust anchors are the web PKI roots compiled into the binary plus the operating system's
+  certificate store (or the file `SSL_CERT_FILE` names), which is how a site's private
+  authority is trusted. Plain HTTP must be asked for per command or per manifest item.
 - **Bounded parsing.** Documents that arrive from outside and are parsed in memory —
   manifests, image configs, token responses, tag lists, chart repository indexes, `Chart.yaml`,
   and the index inside an archive — are read with a size limit. Blobs are streamed to disk
@@ -226,6 +227,22 @@ index over the stored charts, so the server can be used with `helm pull --repo`.
 
 What it does not do: authenticate clients of the servers, terminate TLS, verify signatures,
 or protect against someone with write access to the store directory.
+
+## Architectures
+
+Nothing in the tool is chosen from the machine it runs on. There is no default platform: an
+image keeps every platform of its index unless a filter is given, a filter is compared with
+what the index says and never with the host, and `list` reports what is stored. Sizes and
+offsets are 64-bit throughout, and digests are computed over bytes, so a store, an archive
+and every digest are identical whichever architecture produced them. The tests that cover
+platform selection run on both x86_64 and ARM64 in CI, and one of them deliberately handles
+an image for the architecture the test is not running on.
+
+The `Dockerfile` is the single definition of the static build. Its build stage compiles on
+the target platform's own toolchain (Alpine's Rust image, where the default target is musl and
+linking is static), natively in CI and under emulation when a developer builds the other
+architecture locally. The release binaries, the container image and `hack/build-static.sh`
+all come from that stage.
 
 ## Code layout
 
