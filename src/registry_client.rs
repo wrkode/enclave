@@ -1,6 +1,6 @@
 //! A client for the OCI distribution API: manifests, blobs, tags, uploads and token authentication.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -17,12 +17,14 @@ use crate::credentials::Credentials;
 use crate::digest::Digest;
 use crate::error::{redact_url, Error, Result};
 use crate::oci::{
-    is_manifest_media_type, Descriptor, Document, ACCEPT_MANIFESTS, MAX_MANIFEST_BYTES,
+    is_manifest_media_type, Descriptor, Document, Index, ACCEPT_MANIFESTS, MAX_MANIFEST_BYTES,
+    MEDIA_OCI_INDEX,
 };
 use crate::reference::{api_host, Reference};
 use crate::store::Store;
 
 const DIGEST_HEADER: &str = "Docker-Content-Digest";
+const SUBJECT_HEADER: &str = "OCI-Subject";
 const MAX_TAG_PAGES: usize = 100;
 const MAX_ERROR_DETAIL: usize = 300;
 
@@ -75,6 +77,8 @@ pub struct RegistryClient {
     credentials: Credentials,
     // Authorization header values, keyed by registry, repository and requested actions.
     authorizations: Mutex<HashMap<String, HeaderValue>>,
+    // Repositories whose registry answered that it has no referrers API.
+    without_referrers_api: Mutex<HashSet<String>>,
 }
 
 impl RegistryClient {
@@ -89,6 +93,7 @@ impl RegistryClient {
             http,
             credentials,
             authorizations: Mutex::new(HashMap::new()),
+            without_referrers_api: Mutex::new(HashSet::new()),
         })
     }
 
@@ -263,6 +268,63 @@ impl RegistryClient {
         }))
     }
 
+    /// Asks the referrers API what refers to `subject`. `None` means the registry has no
+    /// such API, in which case the listing lives under a tag instead.
+    pub async fn referrers(
+        &self,
+        remote: &Remote,
+        subject: &Digest,
+    ) -> Result<Option<Vec<Descriptor>>> {
+        let key = format!("{}/{}", remote.registry, remote.repository);
+        let known_absent = self
+            .without_referrers_api
+            .lock()
+            .is_ok_and(|absent| absent.contains(&key));
+        if known_absent {
+            return Ok(None);
+        }
+
+        let mut listed = Vec::new();
+        let mut url = format!("{}/referrers/{subject}", remote.base());
+        for _ in 0..MAX_TAG_PAGES {
+            let response = self
+                .send(remote, "pull", &url, || {
+                    Ok(self.http.get(&url).header(ACCEPT, MEDIA_OCI_INDEX))
+                })
+                .await?;
+            let status = response.status();
+            let next = header_text(&response, LINK.as_str())
+                .and_then(|link| next_link(&link))
+                .and_then(|next| Url::parse(&url).ok()?.join(&next).ok());
+            // A registry that predates the API answers 404, or another client error for a
+            // path it does not know. Refusals and server errors are real failures.
+            let refused = matches!(
+                status,
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+            );
+            let page = if status.is_success() {
+                let body = read_limited(response, MAX_MANIFEST_BYTES, &url).await?;
+                serde_json::from_slice::<Index>(&body).ok()
+            } else if status.is_client_error() && !refused {
+                None
+            } else {
+                return Err(status_error(&url, response).await);
+            };
+            let Some(page) = page else {
+                if let Ok(mut absent) = self.without_referrers_api.lock() {
+                    absent.insert(key);
+                }
+                return Ok(None);
+            };
+            listed.extend(page.manifests);
+            match next {
+                Some(next) => url = next.to_string(),
+                None => break,
+            }
+        }
+        Ok(Some(listed))
+    }
+
     /// Lists every tag of a repository, following pagination links.
     pub async fn tags(&self, remote: &Remote) -> Result<Vec<String>> {
         #[derive(Deserialize)]
@@ -384,13 +446,15 @@ impl RegistryClient {
         Ok(true)
     }
 
+    /// Pushes a manifest. Returns true when the registry acknowledged the manifest's subject,
+    /// which means it lists referrers itself and needs no fallback tag.
     pub async fn push_manifest(
         &self,
         remote: &Remote,
         identifier: &str,
         media_type: &str,
         bytes: &[u8],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let url = format!("{}/manifests/{identifier}", remote.base());
         let response = self
             .send(remote, "pull,push", &url, || {
@@ -404,7 +468,7 @@ impl RegistryClient {
         if !response.status().is_success() {
             return Err(status_error(&url, response).await);
         }
-        Ok(())
+        Ok(response.headers().contains_key(SUBJECT_HEADER))
     }
 
     /// Downloads a small document such as a chart repository index into memory.

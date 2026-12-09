@@ -86,6 +86,7 @@ fn platform_manifest(store: &Store, seed: u64, platform: &str) -> Descriptor {
                 "application/vnd.oci.image.layer.v1.tar+gzip",
             ),
         ],
+        subject: None,
         annotations: BTreeMap::new(),
     };
     let mut descriptor = blob(
@@ -150,6 +151,7 @@ fn attestation_manifest(store: &Store, subject: &Descriptor) -> Descriptor {
             statement.as_bytes(),
             "application/vnd.in-toto+json",
         )],
+        subject: None,
         annotations: BTreeMap::new(),
     };
     let mut descriptor = blob(
@@ -208,6 +210,66 @@ pub fn manifest_blobs(store: &Store, manifest: &Descriptor) -> BTreeSet<String> 
     names
 }
 
+pub const BUNDLE_TYPE: &str = "application/vnd.dev.sigstore.bundle.v0.3+json";
+pub const SBOM_TYPE: &str = "application/vnd.example.sbom.v1+json";
+
+/// Stores an artifact whose manifest names `subject`, the way a signature made by a recent
+/// signing tool is attached to an image, and returns its descriptor.
+pub fn put_referrer(
+    store: &Store,
+    repository: &str,
+    subject: &Descriptor,
+    artifact_type: &str,
+    payload: &[u8],
+) -> Descriptor {
+    let mut layer = blob(store, payload, artifact_type);
+    layer.annotations.insert(
+        "org.opencontainers.image.title".to_string(),
+        "payload.json".to_string(),
+    );
+    let manifest = Manifest {
+        schema_version: 2,
+        media_type: Some(MEDIA_OCI_MANIFEST.to_string()),
+        artifact_type: Some(artifact_type.to_string()),
+        config: blob(store, b"{}", "application/vnd.oci.empty.v1+json"),
+        layers: vec![layer],
+        subject: Some(Descriptor::new(
+            &subject.media_type,
+            subject.digest.clone(),
+            subject.size,
+        )),
+        annotations: BTreeMap::from([(
+            "dev.sigstore.bundle.content".to_string(),
+            "dsse-envelope".to_string(),
+        )]),
+    };
+    let mut descriptor = blob(
+        store,
+        &serde_json::to_vec(&manifest).unwrap(),
+        MEDIA_OCI_MANIFEST,
+    );
+    descriptor.artifact_type = Some(artifact_type.to_string());
+    descriptor
+        .annotations
+        .insert(ANN_SUBJECT.to_string(), subject.digest.to_string());
+    let name = format!("{repository}@{}", descriptor.digest);
+    store
+        .put_entry(&name, Kind::Referrer, descriptor.clone())
+        .unwrap();
+    descriptor
+}
+
+/// The digests of the stored referrer entries, for comparing two stores.
+pub fn referrer_digests(store: &Store) -> BTreeSet<String> {
+    store
+        .entries()
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == Kind::Referrer)
+        .map(|e| e.descriptor.digest.to_string())
+        .collect()
+}
+
 /// Stores a signature artifact for `subject` under the tag a verifier would look for.
 pub fn put_signature(store: &Store, repository: &str, subject: &Digest) -> Descriptor {
     let manifest = Manifest {
@@ -225,6 +287,7 @@ pub fn put_signature(store: &Store, repository: &str, subject: &Digest) -> Descr
                 .as_bytes(),
             "application/vnd.dev.cosign.simplesigning.v1+json",
         )],
+        subject: None,
         annotations: BTreeMap::new(),
     };
     let mut descriptor = blob(
@@ -393,6 +456,9 @@ pub struct PushRegistry {
     pub token: Option<String>,
     pub token_requests: AtomicUsize,
     pub token_scopes: Mutex<Vec<String>>,
+    /// When set, the registry lists referrers itself and acknowledges a pushed subject.
+    /// Otherwise `/referrers/` answers 404, as a registry that predates the API does.
+    pub referrers_api: bool,
 }
 
 pub fn push_router(state: Arc<PushRegistry>) -> Router {
@@ -489,6 +555,36 @@ async fn push_handle(State(state): State<Arc<PushRegistry>>, request: Request) -
             None => reply(StatusCode::NOT_FOUND),
         };
     }
+    if let Some((name, subject)) = rest.rsplit_once("/referrers/") {
+        if !state.referrers_api {
+            return reply(StatusCode::NOT_FOUND);
+        }
+        let mut listed = Vec::new();
+        for ((repository, reference), (media_type, bytes)) in state.manifests.lock().unwrap().iter()
+        {
+            let document: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            let by_digest = reference.starts_with("sha256:");
+            if repository == name && by_digest && document["subject"]["digest"] == subject {
+                listed.push(serde_json::json!({
+                    "mediaType": media_type,
+                    "digest": reference,
+                    "size": bytes.len(),
+                    "artifactType": document["artifactType"],
+                    "annotations": document["annotations"],
+                }));
+            }
+        }
+        let index = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": MEDIA_OCI_INDEX,
+            "manifests": listed,
+        });
+        let mut response = Response::new(Body::from(index.to_string()));
+        response
+            .headers_mut()
+            .insert("content-type", MEDIA_OCI_INDEX.parse().unwrap());
+        return response;
+    }
     if let Some((name, reference)) = rest.rsplit_once("/manifests/") {
         let (name, reference) = (name.to_string(), reference.to_string());
         if method == Method::PUT {
@@ -513,7 +609,15 @@ async fn push_handle(State(state): State<Arc<PushRegistry>>, request: Request) -
             }
             manifests.insert((name.clone(), digest), (content_type.clone(), body.clone()));
             manifests.insert((name, reference), (content_type, body));
-            return reply(StatusCode::CREATED);
+            let mut response = reply(StatusCode::CREATED);
+            if let (true, Some(subject)) =
+                (state.referrers_api, document["subject"]["digest"].as_str())
+            {
+                response
+                    .headers_mut()
+                    .insert("oci-subject", subject.parse().unwrap());
+            }
+            return response;
         }
         return match state.manifests.lock().unwrap().get(&(name, reference)) {
             Some((media_type, bytes)) => {

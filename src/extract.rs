@@ -53,8 +53,8 @@ pub fn payload(store: &Store, entry: &Entry) -> Result<Payload> {
             content: chart::content_layer(store, entry)?,
             content_type: "application/gzip",
         }),
-        Kind::Image | Kind::Signature => Err(Error::Unsupported(format!(
-            "{} is an {}; only files and charts can be written out as a file",
+        Kind::Image | Kind::Signature | Kind::Referrer => Err(Error::Unsupported(format!(
+            "{} is of kind {}; only files and charts can be written out as a file",
             entry.name,
             entry.kind.as_str()
         ))),

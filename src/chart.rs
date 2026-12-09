@@ -176,6 +176,7 @@ pub fn store_archive(store: &Store, archive: &Digest, size: u64) -> Result<(Entr
         artifact_type: None,
         config: Descriptor::new(MEDIA_HELM_CONFIG, config_digest, config_size),
         layers: vec![Descriptor::new(MEDIA_HELM_CHART, archive.clone(), size)],
+        subject: None,
         annotations,
     };
     let bytes = serde_json::to_vec(&manifest).map_err(|e| Error::json("chart manifest", e))?;

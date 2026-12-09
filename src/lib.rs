@@ -13,6 +13,7 @@ pub mod image;
 pub mod manifest;
 pub mod oci;
 pub mod reference;
+pub mod referrers;
 pub mod registry_client;
 pub mod report;
 pub mod serve;

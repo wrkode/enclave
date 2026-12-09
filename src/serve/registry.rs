@@ -9,15 +9,19 @@ use axum::http::header::{ALLOW, CONTENT_TYPE};
 use axum::http::{HeaderValue, Method, Response, StatusCode};
 use axum::Router;
 
-use super::{blob_response, empty, percent_decode, query_param, text};
+use super::{
+    blob_response, empty, log_request, manifest_response, percent_decode, query_param, text,
+};
 use crate::digest::Digest;
 use crate::error::Result;
-use crate::oci::{Descriptor, Document};
+use crate::oci::{Descriptor, Document, MEDIA_OCI_INDEX};
 use crate::reference::{is_valid_component, is_valid_repository, normalize_registry, Reference};
+use crate::referrers;
 use crate::store::{Entry, Kind, Store};
 
 const JSON: &str = "application/json";
 const API_VERSION_HEADER: &str = "docker-distribution-api-version";
+const FILTERS_APPLIED_HEADER: &str = "oci-filters-applied";
 const FILES_NAMESPACE: &str = "files";
 const FILE_TAG: &str = "latest";
 
@@ -35,7 +39,7 @@ pub struct Served {
 /// served under their chart name, files under `files/<name>:latest`.
 pub fn served(entry: &Entry) -> Option<Served> {
     let (host, repository, tag) = match entry.kind {
-        Kind::Image | Kind::Signature => {
+        Kind::Image | Kind::Signature | Kind::Referrer => {
             let reference = Reference::parse(&entry.name).ok()?;
             (
                 Some(reference.registry),
@@ -73,12 +77,21 @@ pub fn served_entries(store: &Store) -> Result<Vec<Served>> {
 
 struct RegistryState {
     store: Store,
+    log_requests: bool,
 }
 
 pub fn router(store: Store) -> Router {
+    router_with(store, false)
+}
+
+/// The same router, optionally writing a line per request to standard error.
+pub fn router_with(store: Store, log_requests: bool) -> Router {
     Router::new()
         .fallback(handle)
-        .with_state(Arc::new(RegistryState { store }))
+        .with_state(Arc::new(RegistryState {
+            store,
+            log_requests,
+        }))
 }
 
 enum Route<'a> {
@@ -87,6 +100,7 @@ enum Route<'a> {
     Tags(&'a str),
     Manifest(&'a str, &'a str),
     Blob(&'a str, &'a str),
+    Referrers(&'a str, &'a str),
     Unknown,
 }
 
@@ -111,6 +125,9 @@ fn route(path: &str) -> Route<'_> {
     }
     if let Some((name, digest)) = rest.rsplit_once("/blobs/") {
         return Route::Blob(name, digest);
+    }
+    if let Some((name, digest)) = rest.rsplit_once("/referrers/") {
+        return Route::Referrers(name, digest);
     }
     Route::Unknown
 }
@@ -149,6 +166,14 @@ fn internal(e: crate::Error) -> Response<Body> {
 }
 
 async fn handle(State(state): State<Arc<RegistryState>>, request: Request) -> Response<Body> {
+    let method = request.method().clone();
+    let target = request.uri().to_string();
+    let response = respond(&state, request).await;
+    log_request(state.log_requests, &method, &target, &response);
+    response
+}
+
+async fn respond(state: &RegistryState, request: Request) -> Response<Body> {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     let parsed = route(&path);
@@ -193,23 +218,51 @@ async fn handle(State(state): State<Arc<RegistryState>>, request: Request) -> Re
             if matching.is_empty() {
                 return name_unknown();
             }
-            match find_manifest(&state.store, &matching, reference) {
-                Some(descriptor) => {
-                    blob_response(
-                        &state.store,
-                        &descriptor.digest,
-                        &descriptor.media_type,
-                        &method,
-                        request.headers(),
-                        true,
-                    )
-                    .await
-                }
-                None => error(
+            if let Some(descriptor) = find_manifest(&state.store, &matching, reference) {
+                blob_response(
+                    &state.store,
+                    &descriptor.digest,
+                    &descriptor.media_type,
+                    &method,
+                    request.headers(),
+                    true,
+                )
+                .await
+            } else if let Some(listing) = referrers_listing(&state.store, &matching, reference) {
+                manifest_response(listing, MEDIA_OCI_INDEX, &method)
+            } else {
+                error(
                     StatusCode::NOT_FOUND,
                     "MANIFEST_UNKNOWN",
                     "manifest unknown",
-                ),
+                )
+            }
+        }
+        Route::Referrers(name, digest) => {
+            let matching = candidates(&entries, name, query);
+            if matching.is_empty() {
+                return name_unknown();
+            }
+            let Ok(subject) = Digest::parse(digest) else {
+                return error(StatusCode::BAD_REQUEST, "DIGEST_INVALID", "invalid digest");
+            };
+            let wanted = query_param(query, "artifactType");
+            let stored = matching.iter().map(|s| &s.entry);
+            // A subject nothing refers to gets an empty listing, not an error.
+            let listing = referrers::listing(&state.store, stored, &subject, wanted.as_deref())
+                .and_then(|index| referrers::listing_bytes(&index));
+            match listing {
+                Ok(bytes) => {
+                    let mut response = manifest_response(bytes, MEDIA_OCI_INDEX, &method);
+                    if wanted.is_some() {
+                        response.headers_mut().insert(
+                            FILTERS_APPLIED_HEADER,
+                            HeaderValue::from_static("artifactType"),
+                        );
+                    }
+                    response
+                }
+                Err(e) => internal(e),
             }
         }
         Route::Blob(name, digest) => {
@@ -276,6 +329,31 @@ fn candidates<'a>(entries: &'a [Served], name: &str, query: Option<&str>) -> Vec
     } else {
         narrowed
     }
+}
+
+// Clients that predate the referrers API read the listing from the tag `sha256-<hex>`, and
+// may then ask for it again by its digest. Both are generated from the stored referrers.
+fn referrers_listing(store: &Store, candidates: &[&Served], reference: &str) -> Option<Vec<u8>> {
+    let generate = |subject: &Digest| {
+        let stored = candidates.iter().map(|s| &s.entry);
+        let index = referrers::listing(store, stored, subject, None).ok()?;
+        (!index.manifests.is_empty())
+            .then(|| referrers::listing_bytes(&index).ok())
+            .flatten()
+    };
+    if let Some(subject) = referrers::subject_of_fallback_tag(reference) {
+        return generate(&subject);
+    }
+    let wanted = Digest::parse(reference).ok()?;
+    let subjects: BTreeSet<Digest> = candidates
+        .iter()
+        .filter(|s| s.entry.kind == Kind::Referrer)
+        .filter_map(|s| Digest::parse(s.entry.subject()?).ok())
+        .collect();
+    subjects
+        .iter()
+        .filter_map(generate)
+        .find(|bytes| Digest::of(bytes) == wanted)
 }
 
 // A digest is only served when it belongs to the repository asked for: the entry itself,
@@ -380,6 +458,10 @@ mod tests {
         assert!(matches!(
             route("/v2/a/blobs/uploads/"),
             Route::Blob("a", "uploads/")
+        ));
+        assert!(matches!(
+            route("/v2/a/b/referrers/sha256:x"),
+            Route::Referrers("a/b", "sha256:x")
         ));
         assert!(matches!(route("/v1/search"), Route::Unknown));
         assert!(matches!(route("/v2x"), Route::Unknown));
