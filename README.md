@@ -276,9 +276,10 @@ repository signed by a private authority, add that authority to the system store
   image's top-level digest is looked up; signatures and attestations attached through the
   referrers API are not fetched.
 - An image added with `--platform` keeps its original index, so its digest and signature stay
-  valid, and keeps the build attestation of each selected platform, which container runtimes
-  ask for. `copy` cannot push such an image to a registry that insists on every entry of the
-  index being present.
+  valid. Only the image manifests and layers of the other platforms are left out; index
+  entries that name no platform, such as build attestations, are all kept because container
+  runtimes fetch them. `copy` cannot push such an image to a registry that insists on every
+  entry of the index being present.
 - Credential helpers (`credsStore`, `credHelpers`) and identity tokens are not supported.
 - Docker schema 1 manifests are not supported. Layers hosted outside the registry
   (foreign layers) are skipped with a warning.

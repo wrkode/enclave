@@ -85,19 +85,22 @@ the selection. A narrowed image still stores the original index unchanged and re
 filter in the `dev.wrkode.enclave.platforms` annotation of its entry. The digest by which
 the image is known, and any signature over it, stay valid.
 
-A filter keeps two sets of index entries:
+A filter drops only the index entries that name a concrete platform it does not select.
+Everything else is kept with all of its blobs:
 
-- the manifests whose platform it selects, and
-- the entries that describe one of those manifests: an entry whose
-  `vnd.docker.reference.digest` annotation holds the digest of a kept manifest. Image
-  builders publish build attestations this way, with the platform `unknown/unknown`, and a
-  container runtime fetches the attestation that belongs to the platform it pulls, so a pull
-  fails without it.
+- the manifests whose platform the filter selects, and
+- every entry that names no concrete platform: no `platform` at all, or the placeholder
+  `unknown/unknown`. Image builders publish build attestations this way, one per platform
+  manifest. Container runtime clients differ in which of them they fetch — some only the one
+  for the platform they pull, some all of them — and fail the pull on any that is missing,
+  so all are kept, including those that describe a platform that was dropped. They are small.
 
-Everything else in the index, including the attestations of platforms that were left out, is
-absent on purpose. `verify`, `save`, `load`, garbage collection and the registry server all
-apply the same rule, so an absent entry is neither a problem nor served. `list` shows the
-selected platforms only. Adding the same image again with another platform widens the filter.
+The manifests of the other platforms, with their configs and layers, are absent on purpose.
+`verify`, `save`, `load`, garbage collection and the registry server all apply this one rule
+(`Index::kept`), so an absent entry is neither a problem nor served, and a missing entry that
+the rule keeps is a problem. `list` shows the selected platforms only. Adding the same image
+again with another platform widens the filter. A filter that selects no concrete platform of
+the index is an error, even when the index has entries without one.
 
 For a single manifest pulled with a filter, the platform is read from the image config and
 compared.

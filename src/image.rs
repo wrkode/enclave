@@ -195,12 +195,13 @@ async fn pull_tree(
         Document::Index(index) => {
             let filter = (!platforms.is_empty()).then_some(platforms);
             let selected = index.kept(filter);
-            if selected.is_empty() && !platforms.is_empty() {
+            // Entries without a platform are always kept, so they do not count as a match.
+            let matched = selected.iter().any(|c| c.concrete_platform().is_some());
+            if !matched && !platforms.is_empty() {
                 let available: Vec<String> = index
                     .manifests
                     .iter()
-                    .filter_map(|c| c.platform.as_ref())
-                    .filter(|p| !p.is_unknown())
+                    .filter_map(|c| c.concrete_platform())
                     .map(Platform::to_string)
                     .collect();
                 return Err(Error::Other(format!(
