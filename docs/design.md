@@ -266,8 +266,13 @@ index over the stored charts, so the server can be used with `helm pull --repo`.
   templates and does not contact a cluster; it has a time limit, and its failure only reduces
   what is discovered.
 
-What it does not do: authenticate clients of the servers, terminate TLS, verify signatures,
-or protect against someone with write access to the store directory.
+- **TLS on the servers.** With a certificate and key, the servers speak HTTPS through
+  rustls, on the same `ring` provider the client uses, so the binary stays static. The files
+  are read again every minute and a failed read keeps the certificate already served, because
+  a certificate manager renews by replacing the files under a running server.
+
+What it does not do: authenticate clients of the servers, verify signatures, or protect
+against someone with write access to the store directory.
 
 ## Architectures
 

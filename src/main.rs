@@ -170,6 +170,8 @@ enum ServeCommand {
         /// Write a line per request to standard error
         #[arg(long)]
         log_requests: bool,
+        #[command(flatten)]
+        tls: TlsArgs,
     },
     /// Files by name and charts as <name>-<version>.tgz
     Files {
@@ -178,7 +180,28 @@ enum ServeCommand {
         /// Write a line per request to standard error
         #[arg(long)]
         log_requests: bool,
+        #[command(flatten)]
+        tls: TlsArgs,
     },
+}
+
+#[derive(Args)]
+struct TlsArgs {
+    /// Serve HTTPS with this PEM certificate chain, read again every minute
+    #[arg(long, requires = "tls_key", env = "ENCLAVE_TLS_CERT")]
+    tls_cert: Option<PathBuf>,
+    /// The PEM private key of --tls-cert
+    #[arg(long, requires = "tls_cert", env = "ENCLAVE_TLS_KEY")]
+    tls_key: Option<PathBuf>,
+}
+
+impl TlsArgs {
+    fn files(self) -> Option<serve::TlsFiles> {
+        Some(serve::TlsFiles {
+            cert: self.tls_cert?,
+            key: self.tls_key?,
+        })
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -368,33 +391,50 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Serve(command) => {
             let store = Store::open_existing(&root)?;
-            let (listen, router, what) = match command {
+            let (listen, router, what, tls) = match command {
                 ServeCommand::Registry {
                     listen,
                     log_requests,
+                    tls,
                 } => (
                     listen,
                     serve::registry::router_with(store, log_requests),
                     "registry",
+                    tls.files(),
                 ),
                 ServeCommand::Files {
                     listen,
                     log_requests,
+                    tls,
                 } => (
                     listen,
                     serve::files::router_with(store, log_requests),
                     "files",
+                    tls.files(),
                 ),
             };
             let listener = serve::bind(listen).await?;
             let bound = listener
                 .local_addr()
                 .map_err(|e| Error::io("reading the listening address", e))?;
+            let scheme = if tls.is_some() { "https" } else { "http" };
             out.info(&format!(
-                "serving {what} from {} on http://{bound} (read-only)",
+                "serving {what} from {} on {scheme}://{bound} (read-only)",
                 root.display()
             ));
-            serve::run(listener, router, serve::shutdown_signal()).await?;
+            match tls {
+                Some(tls) => {
+                    serve::run_tls(
+                        listener,
+                        router,
+                        tls,
+                        serve::TLS_RELOAD_INTERVAL,
+                        serve::shutdown_signal(),
+                    )
+                    .await?
+                }
+                None => serve::run(listener, router, serve::shutdown_signal()).await?,
+            }
         }
         Command::Extract { name, output } => {
             let store = Store::open_existing(&root)?;
