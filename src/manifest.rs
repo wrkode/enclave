@@ -1,6 +1,6 @@
 //! The declarative content manifest read by `enclave sync`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -162,6 +162,13 @@ impl SyncReport {
         } else {
             self.added.push(label.to_string());
         }
+    }
+}
+
+impl SyncReport {
+    /// Every item the sync stored or found already stored.
+    pub fn named(&self) -> BTreeSet<String> {
+        self.added.iter().chain(&self.present).cloned().collect()
     }
 }
 

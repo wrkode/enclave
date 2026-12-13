@@ -41,6 +41,9 @@ enum Command {
         /// Path of the manifest
         #[arg(short = 'f', long = "file")]
         file: PathBuf,
+        /// Then remove what the manifest doesn't list; skipped when anything failed to sync
+        #[arg(long)]
+        prune: bool,
         #[command(flatten)]
         helm: HelmArgs,
     },
@@ -316,7 +319,7 @@ async fn run(cli: Cli) -> Result<()> {
                 outcome.name, outcome.digest, outcome.size
             );
         }
-        Command::Sync { file, helm } => {
+        Command::Sync { file, prune, helm } => {
             let manifest = ContentManifest::load(&file)?;
             let store = Store::open(&root)?;
             let base_dir = file.parent().unwrap_or(Path::new("."));
@@ -329,6 +332,21 @@ async fn run(cli: Cli) -> Result<()> {
             }
             for (name, reason) in &report.failed {
                 println!("failed   {name}: {reason}");
+            }
+            if prune && report.failed.is_empty() {
+                let keep = report.named();
+                let (removed, gc) = blocking(move || store.retain(&keep)).await?;
+                for name in &removed {
+                    println!("removed  {name}");
+                }
+                println!(
+                    "pruned {} item(s), {} blob(s) deleted, {} freed",
+                    removed.len(),
+                    gc.removed,
+                    human(gc.freed)
+                );
+            } else if prune {
+                println!("not pruned, because something failed to sync");
             }
             failures(&report.failed)?;
         }
