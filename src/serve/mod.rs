@@ -1,4 +1,4 @@
-//! The two read-only HTTP servers: an OCI registry and a plain file server.
+//! The two read-only HTTP servers, an OCI registry and a plain file server, in plain HTTP or TLS.
 
 pub mod files;
 pub mod range;
@@ -6,11 +6,15 @@ pub mod registry;
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG};
 use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
 use axum::Router;
+use axum_server::tls_rustls::RustlsConfig;
+use axum_server::Handle;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
 use tokio_util::io::ReaderStream;
@@ -38,6 +42,72 @@ pub async fn run(
         .with_graceful_shutdown(shutdown)
         .await
         .map_err(|e| Error::io("serving", e))
+}
+
+/// A PEM certificate chain and its private key.
+#[derive(Clone, Debug)]
+pub struct TlsFiles {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+/// How often the certificate and key are read again, so a renewed certificate is served
+/// without a restart.
+pub const TLS_RELOAD_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Serves `router` over TLS until `shutdown` completes, reading `tls` again every `reload_every`.
+pub async fn run_tls(
+    listener: TcpListener,
+    router: Router,
+    tls: TlsFiles,
+    reload_every: Duration,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    let config = RustlsConfig::from_pem_file(&tls.cert, &tls.key)
+        .await
+        .map_err(|e| Error::io(tls_context(&tls), e))?;
+    let listener = listener
+        .into_std()
+        .map_err(|e| Error::io("preparing the listener", e))?;
+    let server = axum_server::from_tcp_rustls(listener, config.clone())
+        .map_err(|e| Error::io("preparing the listener", e))?;
+    let handle = Handle::new();
+    let stopper = handle.clone();
+    tokio::spawn(async move {
+        shutdown.await;
+        stopper.graceful_shutdown(None);
+    });
+    let reloader = tokio::spawn(reload(config, tls, reload_every));
+    let served = server
+        .handle(handle)
+        .serve(router.into_make_service())
+        .await;
+    reloader.abort();
+    served.map_err(|e| Error::io("serving", e))
+}
+
+fn tls_context(tls: &TlsFiles) -> String {
+    format!(
+        "reading the TLS certificate {} and key {}",
+        tls.cert.display(),
+        tls.key.display()
+    )
+}
+
+// A file that fails to read keeps the certificate already served: a renewal caught half
+// written is read again at the next tick.
+async fn reload(config: RustlsConfig, tls: TlsFiles, every: Duration) {
+    let mut ticker = tokio::time::interval(every);
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        if let Err(e) = config.reload_from_pem_file(&tls.cert, &tls.key).await {
+            eprintln!(
+                "warning: {}, keeping the current one: {e}",
+                tls_context(&tls)
+            );
+        }
+    }
 }
 
 /// Completes on Ctrl-C, or on SIGTERM where there is one.

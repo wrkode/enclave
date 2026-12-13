@@ -166,8 +166,8 @@ The store lives in `./store` unless `--store <dir>` or `ENCLAVE_STORE` says othe
 | `enclave verify` | Re-hashes every blob and checks that every reference resolves. Exits non-zero on any problem. |
 | `enclave save -o <archive>` | Writes the whole store as one tar+zstd archive. |
 | `enclave load <archive>` | Merges an archive into the store. |
-| `enclave serve registry [--listen 0.0.0.0:5000] [--log-requests]` | A read-only OCI registry over the store. |
-| `enclave serve files [--listen 0.0.0.0:8080] [--log-requests]` | Files by name, charts as `<name>-<version>.tgz`, a Helm repository index at `/index.yaml`, and a plain listing at `/`. |
+| `enclave serve registry [--listen 0.0.0.0:5000] [--log-requests] [--tls-cert crt --tls-key key]` | A read-only OCI registry over the store. |
+| `enclave serve files [--listen 0.0.0.0:8080] [--log-requests] [--tls-cert crt --tls-key key]` | Files by name, charts as `<name>-<version>.tgz`, a Helm repository index at `/index.yaml`, and a plain listing at `/`. |
 | `enclave extract <name> -o <dir>` | Writes a stored file or chart back to disk. |
 | `enclave copy --to <host[:port][/prefix]> [--plain-http]` | Pushes everything to another registry, referrers after the images they are about. |
 
@@ -283,6 +283,11 @@ entry for the registry under `auths`, as `docker login` writes it when no creden
 configured. Credentials are sent only to that registry or to the token endpoint it names, and
 are never printed.
 
+With `--tls-cert` and `--tls-key` (or `ENCLAVE_TLS_CERT` and `ENCLAVE_TLS_KEY`), both PEM, a
+server speaks HTTPS instead of plain HTTP. It reads both files again every minute, so a renewed
+certificate is served without a restart; if they can't be read then, such as midway through a
+renewal, it keeps the one it has and tries again a minute later.
+
 HTTPS servers are verified against the public certificate authorities built into the binary
 and, in addition, against the operating system's certificate store. For a registry or
 repository signed by a private authority, add that authority to the system store, or point
@@ -290,8 +295,8 @@ repository signed by a private authority, add that authority to the system store
 
 ## Limits of this version
 
-- The servers speak plain HTTP and do no authentication. Run them on a trusted network, or
-  behind something that terminates TLS.
+- The servers do no authentication: anyone who can reach them can read everything in the
+  store.
 - One writer at a time. The store is safe against interrupted writes, but two `add` commands
   running together can overwrite each other's `index.json` update.
 - Downloads are sequential and an interrupted blob download starts again from zero.
