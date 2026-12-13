@@ -160,7 +160,7 @@ The store lives in `./store` unless `--store <dir>` or `ENCLAVE_STORE` says othe
 | `enclave add image <ref> [--platform os/arch[/variant]]... [--no-signatures] [--plain-http]` | Pulls an image by tag or digest. Keeps all platforms unless `--platform` is given; `x86_64` and `aarch64` are read as `amd64` and `arm64`. Also stores what refers to the image, such as its signatures; `--no-signatures` skips that. |
 | `enclave add chart <name> --repo <url> [--version v] [--add-images] [--platform ...]` | Fetches a chart from a classic repository (`https://...`) or a registry (`oci://...`). Without `--version`, takes the highest stable release. |
 | `enclave add file <path or url> [--name n]` | Stores a file under a flat name. |
-| `enclave sync -f manifest.yaml` | Adds everything a content manifest lists. |
+| `enclave sync -f manifest.yaml [--prune]` | Adds everything a content manifest lists. With `--prune`, then removes what it doesn't list and the blobs only that used, unless something failed to sync. |
 | `enclave list [-o json]` | Name, kind, digest, size and platforms of every item, and how many referrers an image has. |
 | `enclave remove <name>` | Removes an item and deletes the blobs nothing else uses. |
 | `enclave verify` | Re-hashes every blob and checks that every reference resolves. Exits non-zero on any problem. |

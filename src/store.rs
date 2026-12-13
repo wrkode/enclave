@@ -481,6 +481,25 @@ impl Store {
         Ok((removed, self.gc()?))
     }
 
+    /// Removes every image, chart and file not named in `keep`, and the signatures and referrers
+    /// that leaves without an image, then collects garbage.
+    pub fn retain(&self, keep: &BTreeSet<String>) -> Result<(Vec<String>, GcReport)> {
+        let unwanted: Vec<String> = self
+            .entries()?
+            .into_iter()
+            .filter(|e| matches!(e.kind, Kind::Image | Kind::Chart | Kind::File))
+            .filter(|e| !keep.contains(&e.name))
+            .map(|e| e.name)
+            .collect();
+        let mut removed = if unwanted.is_empty() {
+            Vec::new()
+        } else {
+            self.remove_entries(&unwanted)?
+        };
+        removed.extend(self.prune_orphans()?);
+        Ok((removed, self.gc()?))
+    }
+
     fn remove_entries(&self, names: &[String]) -> Result<Vec<String>> {
         let mut index = self.read_index()?;
         index.manifests.retain(|d| {
