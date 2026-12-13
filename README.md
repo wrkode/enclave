@@ -42,10 +42,10 @@ Other targets, macOS included, are expected to build from source but are not tes
 Each release has a static binary per architecture and a checksum file:
 
 ```sh
-curl -LO https://github.com/wrkode/enclave/releases/download/v0.1.0/enclave-0.1.0-linux-arm64
-curl -LO https://github.com/wrkode/enclave/releases/download/v0.1.0/SHA256SUMS
+curl -LO https://github.com/wrkode/enclave/releases/download/v0.2.0/enclave-0.2.0-linux-arm64
+curl -LO https://github.com/wrkode/enclave/releases/download/v0.2.0/SHA256SUMS
 sha256sum --check --ignore-missing SHA256SUMS
-chmod +x enclave-0.1.0-linux-arm64
+chmod +x enclave-0.2.0-linux-arm64
 ```
 
 The binaries have no dependencies, not even a C library, so they run on any Linux of that
