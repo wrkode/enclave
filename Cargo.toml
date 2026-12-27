@@ -2,6 +2,7 @@
 name = "enclave"
 version = "0.2.0"
 edition = "2021"
+rust-version = "1.88"
 license = "Apache-2.0"
 description = "Package container images, Helm charts and files into one content store, move it as a single archive, and serve it where there is no network."
 readme = "README.md"
