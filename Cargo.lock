@@ -445,7 +445,7 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "axum-server",
- "base64 0.22.1",
+ "base64 0.23.1",
  "clap",
  "flate2",
  "rcgen",
