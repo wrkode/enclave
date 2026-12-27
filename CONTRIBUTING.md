@@ -23,6 +23,10 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+CI also checks dependencies with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) for
+advisories, licences, duplicate crates and sources, using `deny.toml`. If you add or upgrade a
+dependency, `cargo deny check` runs the same checks locally.
+
 The tests start enclave's own servers on loopback ports and need no internet access. One test
 runs a real `helm template` and skips itself when helm is not installed.
 

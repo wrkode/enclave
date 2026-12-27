@@ -11,6 +11,8 @@ when it does.
 - A security policy, a contributing guide, and issue and pull request templates.
 - CI builds and tests with the minimum supported Rust version, 1.88, and checks the
   documentation.
+- CI checks dependencies with cargo-deny for advisories, licences, duplicate crates and
+  sources, on every change and weekly.
 
 ### Changed
 
