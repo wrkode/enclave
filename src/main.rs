@@ -64,7 +64,7 @@ enum Command {
     },
     /// Merge an archive into the store
     Load { archive: PathBuf },
-    /// Serve the store over HTTP, read-only
+    /// Serve the store over HTTP or HTTPS, read-only
     #[command(subcommand)]
     Serve(ServeCommand),
     /// Write a stored file or chart to a directory

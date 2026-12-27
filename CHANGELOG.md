@@ -1,0 +1,48 @@
+# Changelog
+
+Notable changes to enclave. Versions follow [semantic versioning](https://semver.org/); before
+1.0, a minor version may change the command line or the manifest format, and this file says
+when it does.
+
+## [Unreleased]
+
+### Added
+
+- A security policy, a contributing guide, and issue and pull request templates.
+- CI builds and tests with the minimum supported Rust version, 1.88, and checks the
+  documentation.
+
+### Changed
+
+- The help for `serve` says it serves over HTTP or HTTPS.
+
+## [0.2.0] - 2026-12-13
+
+The first published release.
+
+### Added
+
+- A content store in the OCI image layout, holding images, Helm charts and files.
+- `add image`, with every platform kept unless `--platform` names some; `x86_64` and `aarch64`
+  are read as `amd64` and `arm64`.
+- `add chart`, from a classic repository or a registry, with `--add-images` to add the images
+  a chart deploys, found from the `helm.sh/images` annotation and `helm template`.
+- `add file`, from a local path or a URL.
+- `sync -f` with a `ContentManifest`, idempotent, and `--prune` to remove what the manifest no
+  longer lists, unless something failed to sync.
+- `list`, `remove`, `verify`, `extract`, and `copy` to push the store to another registry.
+- `save` and `load`, to move the store as one tar and zstd archive.
+- `serve registry`, a read-only OCI registry that answers the referrers API and the fallback
+  tag, and uses containerd's `?ns=` parameter to tell registries apart.
+- `serve files`, serving files, charts and a Helm repository index.
+- HTTPS on both servers with `--tls-cert` and `--tls-key`; the files are read again every
+  minute, so a renewed certificate is served without a restart.
+- Signatures, attestations and other referrers are fetched with an image, carried by `save`
+  and `load`, checked by `verify`, and pushed by `copy`.
+- Registry credentials from the Docker configuration's `auths`, and servers verified against
+  the built-in roots, the system certificate store or `SSL_CERT_FILE`.
+- Static Linux binaries for amd64 and arm64 with a `SHA256SUMS` file, and a multi-architecture
+  image, `ghcr.io/wrkode/enclave`.
+
+[Unreleased]: https://github.com/wrkode/enclave/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/wrkode/enclave/releases/tag/v0.2.0
