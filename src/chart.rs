@@ -112,7 +112,7 @@ pub fn read_metadata(archive: impl Read) -> Result<ChartMetadata> {
             .read_to_end(&mut text)
             .map_err(|e| Error::Chart(format!("unreadable Chart.yaml: {e}")))?;
         let document: serde_json::Value =
-            serde_yaml_ng::from_slice(&text).map_err(|e| Error::yaml("Chart.yaml", e))?;
+            crate::yaml::from_slice(&text).map_err(|e| Error::yaml("Chart.yaml", e))?;
         let field = |key: &str| {
             document
                 .get(key)
@@ -353,7 +353,7 @@ async fn fetch_classic(
         .get_bytes(index_url.as_str(), options.plain_http, MAX_REPO_INDEX_BYTES)
         .await?;
     let shown = redact_url(index_url.as_str());
-    let index: RepoIndex = serde_yaml_ng::from_slice(&bytes).map_err(|e| Error::yaml(&shown, e))?;
+    let index: RepoIndex = crate::yaml::from_slice(&bytes).map_err(|e| Error::yaml(&shown, e))?;
     let versions = index
         .entries
         .get(name)
@@ -728,7 +728,7 @@ imagePullPolicy: Always
 
     #[test]
     fn repository_indexes_tolerate_numeric_versions_and_empty_entries() {
-        let index: RepoIndex = serde_yaml_ng::from_str(
+        let index: RepoIndex = crate::yaml::from_str(
             "apiVersion: v1\nentries:\n  demo:\n    - version: 1.0\n      urls: [demo-1.0.tgz]\n    - version: 2\n  empty:\n",
         )
         .unwrap();
@@ -736,5 +736,38 @@ imagePullPolicy: Always
         assert_eq!(demo[0].version, "1.0");
         assert_eq!(demo[1].version, "2");
         assert!(index.entries["empty"].is_none());
+    }
+
+    #[test]
+    fn repository_indexes_with_anchors_are_read() {
+        let index: RepoIndex = crate::yaml::from_str(
+            "apiVersion: v1\nentries:\n  demo:\n    - &v1 {version: 1.0.0, urls: [demo-1.0.0.tgz], digest: abc}\n  alias:\n    - *v1\n",
+        )
+        .unwrap();
+        let alias = index.entries["alias"].as_ref().unwrap();
+        assert_eq!(alias[0].version, "1.0.0");
+        assert_eq!(alias[0].urls, ["demo-1.0.0.tgz"]);
+    }
+
+    #[test]
+    fn large_repository_indexes_are_read() {
+        // 500 charts of 100 versions, about 15 MiB: more events than the YAML parser
+        // allows a document by default.
+        let mut text = String::from("apiVersion: v1\nentries:\n");
+        for chart in 0..500 {
+            text.push_str(&format!("  chart{chart}:\n"));
+            for version in 0..100 {
+                text.push_str(&format!(
+                    "  - apiVersion: v2\n    name: chart{chart}\n    version: 1.{version}.0\n    appVersion: \"{version}\"\n    created: \"2024-01-01T00:00:00Z\"\n    description: A chart in a large index\n    digest: {:064x}\n    keywords: [one, two]\n    maintainers:\n    - name: someone\n    urls:\n    - https://charts.example.test/chart{chart}-1.{version}.0.tgz\n",
+                    chart * 100 + version
+                ));
+            }
+        }
+        assert!(text.len() > 10 * 1024 * 1024);
+        let index: RepoIndex = crate::yaml::from_slice(text.as_bytes()).unwrap();
+        assert_eq!(index.entries.len(), 500);
+        let versions = index.entries["chart499"].as_ref().unwrap();
+        assert_eq!(versions.len(), 100);
+        assert_eq!(versions[99].version, "1.99.0");
     }
 }

@@ -19,11 +19,7 @@ all-features = true
 # and a yanked version in Cargo.lock is an error.
 unmaintained = "all"
 yanked = "deny"
-ignore = [
-  # unsafe-libyaml, used through serde_yaml_ng, is archived and has no maintained release. No
-  # vulnerability is known; it stays until enclave moves to a YAML parser in safe Rust.
-  { id = "RUSTSEC-2024-0449", reason = "unmaintained, no known vulnerability; kept until serde_yaml_ng is replaced" },
-]
+ignore = []
 
 [licenses]
 # Permissive licences that are compatible with distributing enclave under Apache-2.0.
