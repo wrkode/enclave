@@ -46,7 +46,7 @@ Pick one:
 - **The container image**, for both architectures: `ghcr.io/wrkode/enclave:0.2.0`
   (see [The container image](#the-container-image)).
 
-- **From source**, with Rust 1.88 or newer:
+- **From source**, with Rust 1.89 or newer:
 
   ```sh
   cargo install --locked --git https://github.com/wrkode/enclave --tag v0.2.0
@@ -93,7 +93,7 @@ volume must be writable by user or group 65532.
 
 ## Build
 
-With a Rust toolchain, 1.88 or newer:
+With a Rust toolchain, 1.89 or newer:
 
 ```sh
 cargo build --release          # target/release/enclave

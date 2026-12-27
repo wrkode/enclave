@@ -9,13 +9,21 @@ when it does.
 ### Added
 
 - A security policy, a contributing guide, and issue and pull request templates.
-- CI builds and tests with the minimum supported Rust version, 1.88, and checks the
+- CI builds and tests with the minimum supported Rust version and checks the
   documentation.
 - CI checks dependencies with cargo-deny for advisories, licences, duplicate crates and
   sources, on every change and weekly.
 
 ### Changed
 
+- YAML (`Chart.yaml`, chart repository indexes, content manifests) is read and written with
+  serde-saphyr, a parser written in safe Rust, instead of serde_yaml_ng and its unmaintained
+  C translation, unsafe-libyaml. Documents parse the same way as before, with two
+  exceptions: collections may nest 64 levels deep rather than 128, and a value with an
+  unknown tag such as `!custom` is read as if untagged everywhere, where it used to be an
+  error in `Chart.yaml`. The served Helm index quotes strings with double quotes instead of
+  single quotes.
+- The minimum supported Rust version is 1.89.
 - The help for `serve` says it serves over HTTP or HTTPS.
 
 ## [0.2.0] - 2026-12-13

@@ -101,7 +101,7 @@ fn parse_platforms(platforms: &[String]) -> Result<Vec<Platform>> {
 impl ContentManifest {
     pub fn parse(text: &str) -> Result<Self> {
         let manifest: ContentManifest =
-            serde_yaml_ng::from_str(text).map_err(|e| Error::yaml("content manifest", e))?;
+            crate::yaml::from_str(text).map_err(|e| Error::yaml("content manifest", e))?;
         manifest.validate()?;
         Ok(manifest)
     }
@@ -345,6 +345,36 @@ spec:
         assert!(with_spec("  files:\n    - name: neither\n").is_err());
         assert!(with_spec("  files:\n    - path: a\n      url: https://example.test/a\n").is_err());
         assert!(with_spec("  charts:\n    - name: demo\n").is_err());
+    }
+
+    #[test]
+    fn anchors_share_values_between_items() {
+        let manifest = with_spec(
+            "  images:\n    - ref: busybox:1.36\n      platforms: &edge [linux/amd64, linux/arm64]\n    - ref: registry.k8s.io/pause:3.10\n      platforms: *edge\n",
+        )
+        .unwrap();
+        assert_eq!(
+            manifest.spec.images[1].platforms,
+            ["linux/amd64", "linux/arm64"]
+        );
+    }
+
+    #[test]
+    fn a_manifest_is_one_document() {
+        let two = "apiVersion: enclave.wrkode.dev/v1alpha1\nkind: ContentManifest\n---\napiVersion: enclave.wrkode.dev/v1alpha1\nkind: ContentManifest\n";
+        assert!(matches!(
+            ContentManifest::parse(two),
+            Err(Error::Yaml { .. })
+        ));
+        assert!(matches!(
+            ContentManifest::parse(""),
+            Err(Error::Yaml { .. })
+        ));
+    }
+
+    #[test]
+    fn repeated_fields_are_rejected() {
+        assert!(with_spec("  images:\n    - ref: busybox\n      ref: alpine\n").is_err());
     }
 
     #[test]

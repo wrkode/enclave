@@ -113,7 +113,7 @@ async fn a_chart_is_served_as_a_tgz_and_listed_in_a_helm_index() {
         .text()
         .await
         .unwrap();
-    let index: serde_json::Value = serde_yaml_ng::from_str(&index).unwrap();
+    let index: serde_json::Value = enclave::yaml::from_str(&index).unwrap();
     let entry = &index["entries"]["demo"][0];
     assert_eq!(index["apiVersion"], "v1");
     assert_eq!(entry["version"], "1.2.3");

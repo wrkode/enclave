@@ -269,7 +269,9 @@ index over the stored charts, so the server can be used with `helm pull --repo`.
 - **Bounded parsing.** Documents that arrive from outside and are parsed in memory —
   manifests, image configs, token responses, tag lists, chart repository indexes, `Chart.yaml`,
   and the index inside an archive — are read with a size limit. Blobs are streamed to disk
-  and never held in memory.
+  and never held in memory. YAML is read by a parser written in safe Rust (serde-saphyr)
+  with limits on events, nodes, nesting depth and alias expansion, so a small document cannot
+  expand into a large one.
 - **Running helm.** `--add-images` runs `helm template` on the chart archive. That renders
   templates and does not contact a cluster; it has a time limit, and its failure only reduces
   what is discovered.

@@ -64,7 +64,7 @@ pub enum Error {
     Yaml {
         context: String,
         #[source]
-        source: serde_yaml_ng::Error,
+        source: crate::yaml::YamlError,
     },
 
     #[error("request to {url} failed: {}", with_causes(.source))]
@@ -129,7 +129,7 @@ impl Error {
         }
     }
 
-    pub fn yaml(context: impl Into<String>, source: serde_yaml_ng::Error) -> Self {
+    pub fn yaml(context: impl Into<String>, source: crate::yaml::YamlError) -> Self {
         Error::Yaml {
             context: context.into(),
             source,

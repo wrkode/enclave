@@ -79,7 +79,7 @@ pub fn helm_index(store: &Store) -> Result<String> {
         entries.entry(name).or_default().push(metadata);
     }
     let index = serde_json::json!({ "apiVersion": "v1", "entries": entries });
-    serde_yaml_ng::to_string(&index).map_err(|e| Error::yaml(HELM_INDEX, e))
+    crate::yaml::to_string(&index).map_err(|e| Error::yaml(HELM_INDEX, e))
 }
 
 fn not_found() -> Response<Body> {
