@@ -35,6 +35,14 @@ unless files are later damaged or deleted, which `enclave verify` detects.
 There is no lock. The store assumes one writer at a time; readers (the servers, `list`,
 `verify`) need none and never write, so they work from read-only media.
 
+### Removal
+
+`remove` and `sync --prune` first take entries out of `index.json`, then the signatures and
+referrers whose subject no image of the same repository still holds, and then collect
+garbage: every blob that no remaining entry reaches is deleted. `sync --prune` keeps exactly
+the images, charts and files the manifest lists, and removes nothing when any item failed to
+sync, so a partial fetch never deletes content that is still wanted.
+
 ### Index entries
 
 Each top-level descriptor in `index.json` carries two annotations:
@@ -265,7 +273,6 @@ index over the stored charts, so the server can be used with `helm pull --repo`.
 - **Running helm.** `--add-images` runs `helm template` on the chart archive. That renders
   templates and does not contact a cluster; it has a time limit, and its failure only reduces
   what is discovered.
-
 - **TLS on the servers.** With a certificate and key, the servers speak HTTPS through
   rustls, on the same `ring` provider the client uses, so the binary stays static. The files
   are read again every minute and a failed read keeps the certificate already served, because

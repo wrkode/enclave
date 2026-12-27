@@ -1,5 +1,9 @@
 # enclave
 
+[![ci](https://github.com/wrkode/enclave/actions/workflows/ci.yml/badge.svg)](https://github.com/wrkode/enclave/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/wrkode/enclave)](https://github.com/wrkode/enclave/releases/latest)
+[![licence](https://img.shields.io/github/license/wrkode/enclave)](LICENSE)
+
 enclave packages everything a disconnected or air-gapped site needs — container images, Helm
 charts and plain files — into one content store, moves that store as a single archive, and
 serves it where there is no network: as a read-only container registry and as a file server.
@@ -7,8 +11,9 @@ serves it where there is no network: as a read-only container registry and as a 
 It is one self-contained binary with no runtime dependencies, meant to be small enough to
 embed in an operating system image for an edge node.
 
-This is version 0.1. The store format is the OCI image layout, so other OCI tools can read it,
-but the command line and the manifest format may still change.
+The current release is 0.2.0. The store format is the OCI image layout, so other OCI tools
+can read it. Until 1.0 the command line and the manifest format may still change; each release
+lists what changed in [CHANGELOG.md](CHANGELOG.md).
 
 ## How it fits together
 
@@ -22,6 +27,32 @@ enclave add / sync  ->  store  ->  enclave save  ->  site.tar.zst
                                    enclave load  ->  store  ->  enclave serve registry
                                                             ->  enclave serve files
 ```
+
+## Install
+
+Pick one:
+
+- **A release binary**, static and with no dependencies, for Linux on x86_64 or ARM64:
+
+  ```sh
+  version=0.2.0
+  arch=$(uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
+  curl -LO https://github.com/wrkode/enclave/releases/download/v$version/enclave-$version-linux-$arch
+  curl -LO https://github.com/wrkode/enclave/releases/download/v$version/SHA256SUMS
+  sha256sum --check --ignore-missing SHA256SUMS
+  sudo install -m 0755 enclave-$version-linux-$arch /usr/local/bin/enclave
+  ```
+
+- **The container image**, for both architectures: `ghcr.io/wrkode/enclave:0.2.0`
+  (see [The container image](#the-container-image)).
+
+- **From source**, with Rust 1.88 or newer:
+
+  ```sh
+  cargo install --locked --git https://github.com/wrkode/enclave --tag v0.2.0
+  ```
+
+Then follow [the walkthrough](#a-two-minute-walkthrough).
 
 ## Platforms
 
@@ -37,28 +68,22 @@ store built on one architecture is served unchanged from the other.
 
 Other targets, macOS included, are expected to build from source but are not tested.
 
-### Getting a binary
+### Release binaries
 
-Each release has a static binary per architecture and a checksum file:
-
-```sh
-curl -LO https://github.com/wrkode/enclave/releases/download/v0.2.0/enclave-0.2.0-linux-arm64
-curl -LO https://github.com/wrkode/enclave/releases/download/v0.2.0/SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS
-chmod +x enclave-0.2.0-linux-arm64
-```
-
-The binaries have no dependencies, not even a C library, so they run on any Linux of that
-architecture and can be copied straight into an operating system image.
+Each release has a static binary per architecture, `enclave-<version>-linux-<arch>`, and a
+`SHA256SUMS` file (see [Install](#install)). The binaries have no dependencies, not even a C
+library, so they run on any Linux of that architecture and can be copied straight into an
+operating system image.
 
 ### The container image
 
 `ghcr.io/wrkode/enclave` is a multi-architecture image holding only the binary and a CA
 bundle. It runs as user 65532 with the store at `/store`, and its entrypoint is `enclave`.
-Tags: `main` and the commit hash for every push to `main`, and the version for every release.
+Tags: the version for every release (`0.2.0`), and `main` and the commit hash for every push
+to `main`. Use a version tag for anything you depend on; `main` moves with development.
 
 ```sh
-docker run --rm -v "$PWD/store":/store -p 5000:5000 ghcr.io/wrkode/enclave:main serve registry
+docker run --rm -v "$PWD/store":/store -p 5000:5000 ghcr.io/wrkode/enclave:0.2.0 serve registry
 ```
 
 That is the form to run as a regional mirror in a cluster: mount the store as a volume,
@@ -68,7 +93,7 @@ volume must be writable by user or group 65532.
 
 ## Build
 
-With a Rust toolchain:
+With a Rust toolchain, 1.88 or newer:
 
 ```sh
 cargo build --release          # target/release/enclave
@@ -320,7 +345,8 @@ repository signed by a private authority, add that authority to the system store
 - Docker schema 1 manifests are not supported. Layers hosted outside the registry
   (foreign layers) are skipped with a warning.
 - `extract` writes files and charts; unpacking an image to a directory is not implemented.
-- `sync` only adds. It does not remove items that are no longer listed.
+- `sync` removes items only when asked with `--prune`, and then only if every listed item
+  synced.
 
 ## Development
 
@@ -333,6 +359,12 @@ cargo test
 The integration tests start enclave's own servers on loopback ports and need no internet.
 One test runs a real `helm template` and skips itself when helm is not installed.
 `docs/design.md` describes the store layout and the security properties.
+
+## Contributing and security
+
+Issues and pull requests are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build,
+test and send a change. Please report vulnerabilities privately, as described in
+[SECURITY.md](SECURITY.md), and not in a public issue.
 
 ## Licence
 
