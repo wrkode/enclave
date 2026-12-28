@@ -6,7 +6,8 @@ pub mod registry;
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -15,6 +16,10 @@ use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode};
 use axum::Router;
 use axum_server::tls_rustls::RustlsConfig;
 use axum_server::Handle;
+use rustls::server::WebPkiClientVerifier;
+use rustls::{RootCertStore, ServerConfig};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
 use tokio_util::io::ReaderStream;
@@ -44,11 +49,28 @@ pub async fn run(
         .map_err(|e| Error::io("serving", e))
 }
 
-/// A PEM certificate chain and its private key.
+/// A PEM certificate chain and its private key, and optionally the authorities whose client
+/// certificates are let in.
 #[derive(Clone, Debug)]
 pub struct TlsFiles {
     pub cert: PathBuf,
     pub key: PathBuf,
+    /// When set, only clients presenting a certificate issued by one of these PEM
+    /// certificates complete the TLS handshake.
+    pub client_ca: Option<PathBuf>,
+    /// PEM certificate revocation lists for the client certificates.
+    pub client_crl: Option<PathBuf>,
+}
+
+impl TlsFiles {
+    pub fn new(cert: PathBuf, key: PathBuf) -> Self {
+        TlsFiles {
+            cert,
+            key,
+            client_ca: None,
+            client_crl: None,
+        }
+    }
 }
 
 /// How often the certificate and key are read again, so a renewed certificate is served
@@ -63,9 +85,7 @@ pub async fn run_tls(
     reload_every: Duration,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()> {
-    let config = RustlsConfig::from_pem_file(&tls.cert, &tls.key)
-        .await
-        .map_err(|e| Error::io(tls_context(&tls), e))?;
+    let config = RustlsConfig::from_config(Arc::new(server_config(&tls)?));
     let listener = listener
         .into_std()
         .map_err(|e| Error::io("preparing the listener", e))?;
@@ -86,26 +106,86 @@ pub async fn run_tls(
     served.map_err(|e| Error::io("serving", e))
 }
 
-fn tls_context(tls: &TlsFiles) -> String {
-    format!(
-        "reading the TLS certificate {} and key {}",
-        tls.cert.display(),
-        tls.key.display()
-    )
+fn tls_error(path: &Path, what: &str) -> Error {
+    Error::Other(format!("cannot read {what} from {}", path.display()))
 }
 
-// A file that fails to read keeps the certificate already served: a renewal caught half
+fn pem_items<T: PemObject>(path: &Path, what: &str) -> Result<Vec<T>> {
+    let items = T::pem_file_iter(path)
+        .map_err(|e| Error::Other(format!("cannot read {}: {e}", path.display())))?
+        .collect::<std::result::Result<Vec<T>, _>>()
+        .map_err(|_| tls_error(path, what))?;
+    if items.is_empty() {
+        return Err(tls_error(path, what));
+    }
+    Ok(items)
+}
+
+/// The TLS configuration the files describe. With a client CA, the handshake requires a
+/// client certificate that chains to it, is meant for client authentication when it says
+/// what it is meant for, and is not revoked by the CRLs given.
+pub fn server_config(tls: &TlsFiles) -> Result<ServerConfig> {
+    let chain: Vec<CertificateDer<'static>> = pem_items(&tls.cert, "a certificate")?;
+    let key =
+        PrivateKeyDer::from_pem_file(&tls.key).map_err(|_| tls_error(&tls.key, "a private key"))?;
+    // The ring provider keeps the binary static. rustls now marks it deprecated because it
+    // offers no post-quantum key exchange, which the servers did not offer before either.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Other(format!("TLS setup: {e}")))?;
+    let builder = match &tls.client_ca {
+        None => builder.with_no_client_auth(),
+        Some(ca) => {
+            let mut roots = RootCertStore::empty();
+            for cert in pem_items::<CertificateDer<'static>>(ca, "a client CA certificate")? {
+                roots
+                    .add(cert)
+                    .map_err(|e| Error::Other(format!("{}: {e}", ca.display())))?;
+            }
+            let crls: Vec<CertificateRevocationListDer<'static>> = match &tls.client_crl {
+                Some(crl) => pem_items(crl, "a certificate revocation list")?,
+                None => Vec::new(),
+            };
+            // A client is checked against the CRLs of its own issuer; one whose issuer has no
+            // list in the file is not refused for that alone.
+            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .with_crls(crls)
+                .only_check_end_entity_revocation()
+                .allow_unknown_revocation_status()
+                .build()
+                .map_err(|e| Error::Other(format!("client certificate setup: {e}")))?;
+            builder.with_client_cert_verifier(verifier)
+        }
+    };
+    let mut config = builder.with_single_cert(chain, key).map_err(|e| {
+        Error::Other(format!(
+            "TLS certificate {} and key {}: {e}",
+            tls.cert.display(),
+            tls.key.display()
+        ))
+    })?;
+    // What the TLS library of the server offers by default.
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(config)
+}
+
+// Files that fail to read keep the configuration already served: a renewal caught half
 // written is read again at the next tick.
 async fn reload(config: RustlsConfig, tls: TlsFiles, every: Duration) {
     let mut ticker = tokio::time::interval(every);
     ticker.tick().await;
     loop {
         ticker.tick().await;
-        if let Err(e) = config.reload_from_pem_file(&tls.cert, &tls.key).await {
-            eprintln!(
-                "warning: {}, keeping the current one: {e}",
-                tls_context(&tls)
-            );
+        let read = {
+            let tls = tls.clone();
+            tokio::task::spawn_blocking(move || server_config(&tls)).await
+        };
+        match read {
+            Ok(Ok(fresh)) => config.reload_from_config(Arc::new(fresh)),
+            Ok(Err(e)) => eprintln!("warning: {e}; keeping the current TLS configuration"),
+            Err(e) => eprintln!("warning: reading the TLS files was interrupted: {e}"),
         }
     }
 }

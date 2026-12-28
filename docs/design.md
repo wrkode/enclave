@@ -387,11 +387,18 @@ index over the stored charts, so the server can be used with `helm pull --repo`.
   rustls, on the same `ring` provider the client uses, so the binary stays static. The files
   are read again every minute and a failed read keeps the certificate already served, because
   a certificate manager renews by replacing the files under a running server.
+- **Client certificates.** With `--client-ca`, the TLS configuration requires a client
+  certificate that chains to one of the given authorities (rustls's WebPKI client verifier),
+  with the client-authentication purpose when the certificate lists its purposes. Revocation
+  is checked against `--client-crl` for the client's own certificate; a client whose issuer
+  has no list in the file is not refused for that alone. The authorities and lists are read
+  again with the server certificate, every minute. Refusal happens in the handshake, so a
+  refused client never reaches the HTTP handlers.
 
 - **Signature verification.** Optional, with a policy; see Verification above. It refuses
   rather than warns, and a refused image is never recorded.
 
-What it does not do: authenticate clients of the servers, verify signatures unless given a
+What it does not do: authenticate clients of the servers unless given a client CA, verify signatures unless given a
 policy, or protect against someone with write access to the store directory.
 
 ## Architectures
