@@ -1,10 +1,11 @@
 //! The on-disk content store: an OCI image layout with one `index.json` entry per stored item.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
@@ -172,12 +173,28 @@ pub struct GcReport {
 #[derive(Clone, Debug)]
 pub struct Store {
     root: PathBuf,
+    // Shared by the clones of this store, so that tasks of one process take turns.
+    guards: Arc<Guards>,
 }
+
+#[derive(Debug, Default)]
+struct Guards {
+    // Held from reading `index.json` to writing it back.
+    index: Mutex<()>,
+    // One lock per entry name that a task is adding or changing.
+    names: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// Keeps other tasks of this process from adding or changing an entry until it is dropped.
+pub type NameClaim = tokio::sync::OwnedMutexGuard<()>;
 
 impl Store {
     /// Opens the store at `root`, creating an empty layout when there is none.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
-        let store = Store { root: root.into() };
+        let store = Store {
+            root: root.into(),
+            guards: Arc::default(),
+        };
         let blobs = store.blobs_dir();
         fs::create_dir_all(&blobs).map_err(|e| Error::path(&blobs, e))?;
         if store.root.join(LAYOUT_FILE).exists() {
@@ -230,12 +247,38 @@ impl Store {
 
     /// Opens a store without writing anything, so it works from read-only media.
     pub fn open_existing(root: impl Into<PathBuf>) -> Result<Self> {
-        let store = Store { root: root.into() };
+        let store = Store {
+            root: root.into(),
+            guards: Arc::default(),
+        };
         if !store.root.join(LAYOUT_FILE).is_file() {
             return Err(store.invalid("no content store here (oci-layout is missing)"));
         }
         store.check_layout()?;
         Ok(store)
+    }
+
+    /// Waits until no other task of this process is adding or changing the entry `name`,
+    /// then keeps the others waiting until the returned claim is dropped. Tasks waiting for
+    /// the same name get it in the order they asked.
+    pub async fn claim_name(&self, name: &str) -> NameClaim {
+        let lock = self
+            .guards
+            .names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(name.to_string())
+            .or_default()
+            .clone();
+        lock.lock_owned().await
+    }
+
+    // Taken by every change of `index.json`, which is read, changed and written back whole.
+    fn lock_index(&self) -> MutexGuard<'_, ()> {
+        self.guards
+            .index
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn root(&self) -> &Path {
@@ -497,6 +540,7 @@ impl Store {
             }
         }
         let names: BTreeSet<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        let _index = self.lock_index();
         let mut index = self.read_index()?;
         index.manifests.retain(|d| {
             d.annotations
@@ -580,6 +624,12 @@ impl Store {
     }
 
     fn remove_entries(&self, names: &[String]) -> Result<Vec<String>> {
+        let _index = self.lock_index();
+        self.remove_from_index(names)
+    }
+
+    // The caller holds the index lock.
+    fn remove_from_index(&self, names: &[String]) -> Result<Vec<String>> {
         let mut index = self.read_index()?;
         index.manifests.retain(|d| {
             d.annotations
@@ -609,6 +659,7 @@ impl Store {
     /// Removes signatures and referrers whose subject is no longer held by an image entry
     /// of the same repository. Their blobs go with the next garbage collection.
     pub fn prune_orphans(&self) -> Result<Vec<String>> {
+        let _index = self.lock_index();
         let entries = self.entries()?;
         let mut held: BTreeSet<(String, String)> = BTreeSet::new();
         for image in entries.iter().filter(|e| e.kind == Kind::Image) {
@@ -633,7 +684,7 @@ impl Store {
         if orphans.is_empty() {
             return Ok(orphans);
         }
-        self.remove_entries(&orphans)
+        self.remove_from_index(&orphans)
     }
 
     /// Walks an entry's manifests and reports every blob it depends on.
@@ -1098,6 +1149,28 @@ impl AsyncBlobWriter {
 mod tests {
     use super::*;
     use crate::oci::{Manifest, MEDIA_OCI_INDEX, MEDIA_OCI_MANIFEST};
+
+    #[test]
+    fn entries_put_from_many_threads_are_all_kept() {
+        let (_dir, store) = new_store();
+        let digest = blob(&store, b"{}", "application/vnd.oci.image.manifest.v1+json").digest;
+        let threads: Vec<_> = (0..16)
+            .map(|i| {
+                let store = store.clone();
+                let digest = digest.clone();
+                std::thread::spawn(move || {
+                    let descriptor = Descriptor::new(MEDIA_OCI_MANIFEST, digest, 2);
+                    store
+                        .put_entry(&format!("item-{i}"), Kind::File, descriptor)
+                        .unwrap();
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(store.entries().unwrap().len(), 16);
+    }
 
     fn new_store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();

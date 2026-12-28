@@ -94,6 +94,7 @@ pub struct RegistryClient {
     without_referrers_api: Mutex<HashSet<String>>,
     // Bounds how many blob downloads run at once, across every caller of this client.
     downloads: tokio::sync::Semaphore,
+    parallel_downloads: usize,
 }
 
 impl RegistryClient {
@@ -110,13 +111,20 @@ impl RegistryClient {
             authorizations: Mutex::new(HashMap::new()),
             without_referrers_api: Mutex::new(HashSet::new()),
             downloads: tokio::sync::Semaphore::new(DEFAULT_PARALLEL_DOWNLOADS),
+            parallel_downloads: DEFAULT_PARALLEL_DOWNLOADS,
         })
     }
 
     /// Sets how many blobs are downloaded at once; 1 downloads one after the other.
     pub fn with_parallel_downloads(mut self, count: usize) -> Self {
-        self.downloads = tokio::sync::Semaphore::new(count.max(1));
+        self.parallel_downloads = count.max(1);
+        self.downloads = tokio::sync::Semaphore::new(self.parallel_downloads);
         self
+    }
+
+    /// How many blobs are downloaded at once.
+    pub fn parallel_downloads(&self) -> usize {
+        self.parallel_downloads
     }
 
     fn cached_authorization(&self, key: &str) -> Option<HeaderValue> {

@@ -6,6 +6,16 @@ when it does.
 
 ## [Unreleased]
 
+### Added
+
+- `sync` adds several images, charts and files at once, as many as `--jobs` allows, and still
+  reports them in the manifest's order.
+
+### Changed
+
+- Progress lines about an image start with its name, so that lines of images added at the
+  same time can be told apart.
+
 ## [0.5.0] - 2026-12-28
 
 ### Added

@@ -77,6 +77,7 @@ pub async fn add_file(
         })?,
     };
     validate_file_name(&name)?;
+    let _claim = store.claim_name(&name).await;
 
     if is_url(source) {
         if options.skip_if_present {
