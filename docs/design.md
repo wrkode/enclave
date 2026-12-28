@@ -32,8 +32,14 @@ Content goes in bottom-up: layers and configs first, then the manifest that refe
 then the index entry. An entry in `index.json` therefore always points at complete content,
 unless files are later damaged or deleted, which `enclave verify` detects.
 
-There is no lock. The store assumes one writer at a time; readers (the servers, `list`,
-`verify`) need none and never write, so they work from read-only media.
+Commands that change the store (`add`, `sync`, `remove` and `load`) hold its write lock for
+their whole run: an exclusive lock on the file `enclave.lock` in the store's root. A second
+such command says it is waiting and starts when the first ends, so two writers never lose each
+other's update to `index.json`, and garbage collection never deletes a blob, or a temporary
+file under `tmp/`, that another command is still writing. A new store is created only after
+the lock is taken. The lock file stays in place; the operating system releases the lock when
+the command ends, however it ends. Readers (the servers, `list`, `verify`, `save`, `extract`
+and `copy`) take no lock and never write, so they work from read-only media.
 
 ### Removal
 

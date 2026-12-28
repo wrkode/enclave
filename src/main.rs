@@ -16,7 +16,7 @@ use enclave::oci::Platform;
 use enclave::reference::Reference;
 use enclave::registry_client::RegistryClient;
 use enclave::report::{Reporter, Stderr};
-use enclave::store::Store;
+use enclave::store::{Store, WriteLock};
 use enclave::{archive, extract, serve, Error, Result};
 
 /// Package images, charts and files for sites without a network, and serve them there.
@@ -242,6 +242,20 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| Error::Other(format!("the operation was interrupted: {e}")))?
 }
 
+// Opens the store for a command that changes it, holding the store's write lock until the
+// returned lock is dropped, so that two such commands run one after the other.
+async fn open_for_writing(root: &Path) -> Result<(Store, WriteLock)> {
+    let root = root.to_path_buf();
+    blocking(move || Store::open_locked(&root, || waiting_for(&root))).await
+}
+
+fn waiting_for(root: &Path) {
+    Stderr.info(&format!(
+        "waiting for another enclave command to finish writing to {}",
+        root.display()
+    ));
+}
+
 fn failures(failed: &[(String, String)]) -> Result<()> {
     if failed.is_empty() {
         return Ok(());
@@ -261,7 +275,7 @@ async fn run(cli: Cli) -> Result<()> {
     let root = cli.store;
     match cli.command {
         Command::Add(AddCommand::Image { reference, fetch }) => {
-            let store = Store::open(&root)?;
+            let (store, _lock) = open_for_writing(&root).await?;
             let reference = Reference::parse(&reference)?;
             let outcome =
                 add_image(&store, &client()?, &reference, &fetch.options()?, &out).await?;
@@ -285,7 +299,7 @@ async fn run(cli: Cli) -> Result<()> {
             fetch,
             helm,
         }) => {
-            let store = Store::open(&root)?;
+            let (store, _lock) = open_for_writing(&root).await?;
             let mut options = ChartOptions::new(&repo);
             options.version = version;
             options.add_images = add_images;
@@ -307,7 +321,7 @@ async fn run(cli: Cli) -> Result<()> {
             name,
             plain_http,
         }) => {
-            let store = Store::open(&root)?;
+            let (store, _lock) = open_for_writing(&root).await?;
             let options = FileOptions {
                 name,
                 plain_http,
@@ -321,7 +335,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Sync { file, prune, helm } => {
             let manifest = ContentManifest::load(&file)?;
-            let store = Store::open(&root)?;
+            let (store, _lock) = open_for_writing(&root).await?;
             let base_dir = file.parent().unwrap_or(Path::new("."));
             let report = sync(&store, &client()?, &manifest, base_dir, &helm.helm, &out).await?;
             for name in &report.added {
@@ -363,6 +377,10 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Remove { name } => {
             let store = Store::open_existing(&root)?;
+            let _lock = {
+                let store = store.clone();
+                blocking(move || store.lock(|| waiting_for(store.root()))).await?
+            };
             let (removed, gc) = store.remove(&name)?;
             for name in removed {
                 println!("removed {name}");
@@ -400,7 +418,7 @@ async fn run(cli: Cli) -> Result<()> {
             );
         }
         Command::Load { archive } => {
-            let store = Store::open(&root)?;
+            let (store, _lock) = open_for_writing(&root).await?;
             let report = blocking(move || archive::load(&store, &archive)).await?;
             println!(
                 "loaded {} item(s): {} blob(s) added, {} already stored",
