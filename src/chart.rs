@@ -442,9 +442,13 @@ async fn fetch_oci(
         .iter()
         .find(|layer| layer.media_type == MEDIA_HELM_CHART)
         .ok_or_else(|| Error::Chart(format!("{shown}:{tag} has no chart layer")))?;
-    for blob in std::iter::once(&manifest.config).chain(&manifest.layers) {
-        client.pull_blob(&remote, blob, store).await?;
-    }
+    client
+        .pull_blobs(
+            &remote,
+            std::iter::once(&manifest.config).chain(&manifest.layers),
+            store,
+        )
+        .await?;
     store.put_bytes(&fetched.bytes, Some(&fetched.digest))?;
 
     // The manifest is kept byte for byte, so the chart keeps the digest it has upstream.

@@ -241,22 +241,33 @@ async fn pull_tree(
                     available.join(", ")
                 )));
             }
+            // The platform manifests first, then all their blobs at once, then each manifest:
+            // a manifest goes in only after everything it refers to.
+            let mut children = Vec::new();
             for child in &selected {
-                pull_child(store, client, remote, child, counters, out).await?;
+                children.push(child_manifest(store, client, remote, child, out).await?);
+            }
+            let blobs: Vec<&Descriptor> = children
+                .iter()
+                .flat_map(|(_, _, manifest)| registry_blobs(manifest, out))
+                .collect();
+            pull_blobs(store, client, remote, blobs, counters).await?;
+            for (child, bytes, _) in &children {
+                store.put_bytes(bytes, Some(&child.digest))?;
             }
             Ok(selected.len() < index.manifests.len())
         }
     }
 }
 
-async fn pull_child(
+// Reads a platform manifest from the store or the registry, checking its size.
+async fn child_manifest<'a>(
     store: &Store,
     client: &RegistryClient,
     remote: &Remote,
-    child: &Descriptor,
-    counters: &mut Counters,
+    child: &'a Descriptor,
     out: &dyn Reporter,
-) -> Result<()> {
+) -> Result<(&'a Descriptor, Vec<u8>, Manifest)> {
     let bytes = if store.has_blob(&child.digest) {
         store.read_small_blob(&child.digest)?
     } else {
@@ -278,19 +289,28 @@ async fn pull_child(
             if let Some(platform) = child.platform.as_ref().filter(|p| !p.is_unknown()) {
                 out.info(&format!("  {platform}"));
             }
-            pull_blob(store, client, remote, &manifest.config, counters).await?;
-            pull_layers(store, client, remote, &manifest, counters, out).await?;
+            Ok((child, bytes, manifest))
         }
-        Document::Index(_) => {
-            return Err(Error::Unsupported(format!(
-                "{} is an image index inside an image index",
-                child.digest
-            )))
-        }
+        Document::Index(_) => Err(Error::Unsupported(format!(
+            "{} is an image index inside an image index",
+            child.digest
+        ))),
     }
-    // The manifest goes in last, so its presence implies its blobs are there.
-    store.put_bytes(&bytes, Some(&child.digest))?;
-    Ok(())
+}
+
+// The config and layers of a manifest that the registry holds. A layer hosted elsewhere is
+// reported and left out.
+fn registry_blobs<'a>(
+    manifest: &'a Manifest,
+    out: &dyn Reporter,
+) -> impl Iterator<Item = &'a Descriptor> {
+    for layer in manifest.layers.iter().filter(|l| l.is_foreign()) {
+        out.warn(&format!(
+            "layer {} is hosted outside the registry and was not stored",
+            layer.digest
+        ));
+    }
+    std::iter::once(&manifest.config).chain(manifest.layers.iter().filter(|l| !l.is_foreign()))
 }
 
 async fn pull_layers(
@@ -301,17 +321,8 @@ async fn pull_layers(
     counters: &mut Counters,
     out: &dyn Reporter,
 ) -> Result<()> {
-    for layer in &manifest.layers {
-        if layer.is_foreign() {
-            out.warn(&format!(
-                "layer {} is hosted outside the registry and was not stored",
-                layer.digest
-            ));
-            continue;
-        }
-        pull_blob(store, client, remote, layer, counters).await?;
-    }
-    Ok(())
+    let layers: Vec<&Descriptor> = registry_blobs(manifest, out).skip(1).collect();
+    pull_blobs(store, client, remote, layers, counters).await
 }
 
 async fn pull_blob(
@@ -326,6 +337,19 @@ async fn pull_blob(
     } else {
         counters.reused += 1;
     }
+    Ok(())
+}
+
+async fn pull_blobs(
+    store: &Store,
+    client: &RegistryClient,
+    remote: &Remote,
+    descriptors: Vec<&Descriptor>,
+    counters: &mut Counters,
+) -> Result<()> {
+    let (fetched, reused) = client.pull_blobs(remote, descriptors, store).await?;
+    counters.fetched += fetched;
+    counters.reused += reused;
     Ok(())
 }
 
@@ -357,8 +381,8 @@ async fn add_signature(
                 "a signature that is an index".to_string(),
             ));
         };
-        pull_blob(store, client, remote, &manifest.config, counters).await?;
-        pull_layers(store, client, remote, &manifest, counters, out).await?;
+        let blobs: Vec<&Descriptor> = registry_blobs(&manifest, out).collect();
+        pull_blobs(store, client, remote, blobs, counters).await?;
         store.put_bytes(&fetched.bytes, Some(&fetched.digest))?;
 
         let mut descriptor = fetched.descriptor();

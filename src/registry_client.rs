@@ -23,6 +23,9 @@ use crate::oci::{
 use crate::reference::{api_host, Reference};
 use crate::store::{AsyncBlobWriter, Store};
 
+/// How many blobs are downloaded at once unless the client is told otherwise.
+pub const DEFAULT_PARALLEL_DOWNLOADS: usize = 4;
+
 const DIGEST_HEADER: &str = "Docker-Content-Digest";
 const SUBJECT_HEADER: &str = "OCI-Subject";
 const MAX_TAG_PAGES: usize = 100;
@@ -89,6 +92,8 @@ pub struct RegistryClient {
     authorizations: Mutex<HashMap<String, HeaderValue>>,
     // Repositories whose registry answered that it has no referrers API.
     without_referrers_api: Mutex<HashSet<String>>,
+    // Bounds how many blob downloads run at once, across every caller of this client.
+    downloads: tokio::sync::Semaphore,
 }
 
 impl RegistryClient {
@@ -104,7 +109,14 @@ impl RegistryClient {
             credentials,
             authorizations: Mutex::new(HashMap::new()),
             without_referrers_api: Mutex::new(HashSet::new()),
+            downloads: tokio::sync::Semaphore::new(DEFAULT_PARALLEL_DOWNLOADS),
         })
+    }
+
+    /// Sets how many blobs are downloaded at once; 1 downloads one after the other.
+    pub fn with_parallel_downloads(mut self, count: usize) -> Self {
+        self.downloads = tokio::sync::Semaphore::new(count.max(1));
+        self
     }
 
     fn cached_authorization(&self, key: &str) -> Option<HeaderValue> {
@@ -375,6 +387,11 @@ impl RegistryClient {
         if store.has_blob(&descriptor.digest) {
             return Ok(false);
         }
+        let _permit = self
+            .downloads
+            .acquire()
+            .await
+            .map_err(|e| Error::Other(format!("downloads were stopped: {e}")))?;
         let url = format!("{}/blobs/{}", remote.base(), descriptor.digest);
         self.fetch_blob(
             &Source::Registry(remote),
@@ -490,6 +507,36 @@ impl RegistryClient {
             }
             return Ok(());
         }
+    }
+
+    /// Pulls several blobs at once, up to the client's limit, each digest once. Returns how
+    /// many were fetched and how many were already there, a repeated digest counting as
+    /// already there. The first failure stops the rest; what they had downloaded is kept
+    /// for the next attempt.
+    pub async fn pull_blobs<'a>(
+        &self,
+        remote: &Remote,
+        descriptors: impl IntoIterator<Item = &'a Descriptor>,
+        store: &Store,
+    ) -> Result<(usize, usize)> {
+        let mut seen = HashSet::new();
+        let mut repeated = 0;
+        let mut unique = Vec::new();
+        for descriptor in descriptors {
+            if seen.insert(&descriptor.digest) {
+                unique.push(descriptor);
+            } else {
+                repeated += 1;
+            }
+        }
+        let pulled = futures_util::future::try_join_all(
+            unique
+                .into_iter()
+                .map(|descriptor| self.pull_blob(remote, descriptor, store)),
+        )
+        .await?;
+        let fetched = pulled.iter().filter(|&&fetched| fetched).count();
+        Ok((fetched, pulled.len() - fetched + repeated))
     }
 
     pub async fn blob_exists(&self, remote: &Remote, digest: &Digest) -> Result<bool> {

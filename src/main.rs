@@ -14,7 +14,7 @@ use enclave::image::{add_image, ImageOptions};
 use enclave::manifest::{sync, ContentManifest};
 use enclave::oci::Platform;
 use enclave::reference::Reference;
-use enclave::registry_client::RegistryClient;
+use enclave::registry_client::{RegistryClient, DEFAULT_PARALLEL_DOWNLOADS};
 use enclave::report::{Reporter, Stderr};
 use enclave::store::{ReadLock, Store, WriteLock};
 use enclave::{archive, extract, serve, Error, Result};
@@ -26,6 +26,16 @@ struct Cli {
     /// Directory of the content store
     #[arg(long, global = true, env = "ENCLAVE_STORE", default_value = "./store")]
     store: PathBuf,
+
+    /// How many blobs to download at once
+    #[arg(
+        long,
+        global = true,
+        env = "ENCLAVE_JOBS",
+        default_value_t = DEFAULT_PARALLEL_DOWNLOADS as u64,
+        value_parser = clap::value_parser!(u64).range(1..=64)
+    )]
+    jobs: u64,
 
     #[command(subcommand)]
     command: Command,
@@ -226,12 +236,12 @@ async fn main() -> ExitCode {
 }
 
 // An unreadable Docker configuration should not stop anonymous pulls, so it only warns.
-fn client() -> Result<RegistryClient> {
+fn client(jobs: u64) -> Result<RegistryClient> {
     let credentials = Credentials::from_default_location().unwrap_or_else(|e| {
         Stderr.warn(&format!("{e}; continuing without credentials"));
         Credentials::anonymous()
     });
-    RegistryClient::new(credentials)
+    Ok(RegistryClient::new(credentials)?.with_parallel_downloads(jobs as usize))
 }
 
 async fn blocking<T: Send + 'static>(
@@ -280,12 +290,13 @@ fn failures(failed: &[(String, String)]) -> Result<()> {
 async fn run(cli: Cli) -> Result<()> {
     let out = Stderr;
     let root = cli.store;
+    let jobs = cli.jobs;
     match cli.command {
         Command::Add(AddCommand::Image { reference, fetch }) => {
             let (store, _lock) = open_for_writing(&root).await?;
             let reference = Reference::parse(&reference)?;
             let outcome =
-                add_image(&store, &client()?, &reference, &fetch.options()?, &out).await?;
+                add_image(&store, &client(jobs)?, &reference, &fetch.options()?, &out).await?;
             let mut extras = String::new();
             if outcome.signature {
                 extras.push_str(", signature stored");
@@ -316,7 +327,7 @@ async fn run(cli: Cli) -> Result<()> {
                 skip_if_present: true,
                 ..fetch.options()?
             };
-            let outcome = add_chart(&store, &client()?, &name, &options, &out).await?;
+            let outcome = add_chart(&store, &client(jobs)?, &name, &options, &out).await?;
             println!("added {} {}", outcome.name, outcome.digest);
             for image in &outcome.images {
                 println!("added {image}");
@@ -334,7 +345,7 @@ async fn run(cli: Cli) -> Result<()> {
                 plain_http,
                 skip_if_present: false,
             };
-            let outcome = add_file(&store, &client()?, &source, &options).await?;
+            let outcome = add_file(&store, &client(jobs)?, &source, &options).await?;
             println!(
                 "added {} {} ({} bytes)",
                 outcome.name, outcome.digest, outcome.size
@@ -344,7 +355,15 @@ async fn run(cli: Cli) -> Result<()> {
             let manifest = ContentManifest::load(&file)?;
             let (store, _lock) = open_for_writing(&root).await?;
             let base_dir = file.parent().unwrap_or(Path::new("."));
-            let report = sync(&store, &client()?, &manifest, base_dir, &helm.helm, &out).await?;
+            let report = sync(
+                &store,
+                &client(jobs)?,
+                &manifest,
+                base_dir,
+                &helm.helm,
+                &out,
+            )
+            .await?;
             for name in &report.added {
                 println!("added    {name}");
             }
@@ -491,7 +510,7 @@ async fn run(cli: Cli) -> Result<()> {
             let store = Store::open_existing(&root)?;
             let _lock = lock_for_reading(&store).await?;
             let options = CopyOptions { to, plain_http };
-            let report = copy(&store, &client()?, &options, &out).await?;
+            let report = copy(&store, &client(jobs)?, &options, &out).await?;
             println!(
                 "pushed {} item(s), {} blob(s) uploaded, {} already there, {} skipped, {} failed",
                 report.pushed.len(),

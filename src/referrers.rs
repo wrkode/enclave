@@ -130,16 +130,12 @@ async fn store_referrer(
             ),
         });
     }
-    for blob in std::iter::once(&manifest.config).chain(&manifest.layers) {
-        if blob.is_foreign() {
-            continue;
-        }
-        if client.pull_blob(remote, blob, store).await? {
-            fetched.blobs_fetched += 1;
-        } else {
-            fetched.blobs_reused += 1;
-        }
-    }
+    let blobs = std::iter::once(&manifest.config)
+        .chain(&manifest.layers)
+        .filter(|blob| !blob.is_foreign());
+    let (pulled, reused) = client.pull_blobs(remote, blobs, store).await?;
+    fetched.blobs_fetched += pulled;
+    fetched.blobs_reused += reused;
     let (digest, size) = store.put_bytes(&bytes, Some(&listed.digest))?;
 
     let mut descriptor = Descriptor::new(&media_type, digest, size);

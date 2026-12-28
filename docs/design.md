@@ -117,6 +117,11 @@ the selection. A narrowed image still stores the original index unchanged and re
 filter in the `dev.wrkode.enclave.platforms` annotation of its entry. The digest by which
 the image is known, and any signature over it, stay valid.
 
+The platform manifests are fetched first, then all their blobs, several at once, each digest
+once, and then each manifest is stored: as everywhere in the store, a manifest goes in only
+after everything it refers to. How many downloads run at once is one limit for the whole
+command (`--jobs`, four by default), shared by images, signatures, referrers and charts.
+
 A filter drops only the index entries that name a concrete platform it does not select.
 Everything else is kept with all of its blobs:
 
