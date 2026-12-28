@@ -449,9 +449,17 @@ spec:
 
     let target = new_store(dir.path(), "target");
     let helm = Path::new("helm");
-    let first = sync(&target, &client(), &manifest, dir.path(), helm, &Silent)
-        .await
-        .unwrap();
+    let first = sync(
+        &target,
+        &client(),
+        &manifest,
+        dir.path(),
+        helm,
+        None,
+        &Silent,
+    )
+    .await
+    .unwrap();
     assert!(first.failed.is_empty(), "{:?}", first.failed);
     assert_eq!(first.added.len(), 4, "{:?}", first.added);
     assert!(first.present.is_empty());
@@ -463,9 +471,17 @@ spec:
     drop(registry);
     drop(files);
     let recorder = Recorder::default();
-    let second = sync(&target, &client(), &manifest, dir.path(), helm, &recorder)
-        .await
-        .unwrap();
+    let second = sync(
+        &target,
+        &client(),
+        &manifest,
+        dir.path(),
+        helm,
+        None,
+        &recorder,
+    )
+    .await
+    .unwrap();
     assert!(second.failed.is_empty(), "{:?}", second.failed);
     let warnings: Vec<String> = recorder
         .lines
@@ -512,6 +528,7 @@ spec:
         &manifest,
         dir.path(),
         Path::new("helm"),
+        None,
         &Silent,
     )
     .await

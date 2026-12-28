@@ -10,9 +10,8 @@ Nothing at the moment. Items move here from Later when work on them starts.
 
 ## Later
 
-- **Optional verification.** Checking signatures against a key or a policy when content is
-  added or loaded, for sites that want enclave to refuse what does not verify. Carrying
-  signatures unverified stays the default.
+- **More verification.** Signatures from transparency logs that rely on a timestamp
+  authority (Rekor v2), and verification of charts.
 - **Access control on the servers.** An optional check, such as client certificates, for
   sites that cannot rely on the network alone to decide who may read the store.
 - **More referrers.** Following referrers that are themselves an index, and referrers of

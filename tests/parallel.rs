@@ -204,6 +204,7 @@ async fn sync_adds_several_items_at_once_and_reports_them_in_order() {
         &manifest,
         dir.path(),
         Path::new("helm"),
+        None,
         &Silent,
     )
     .await
@@ -233,6 +234,7 @@ async fn sync_adds_one_item_at_a_time_when_asked() {
         &manifest,
         dir.path(),
         Path::new("helm"),
+        None,
         &Silent,
     )
     .await
@@ -275,6 +277,7 @@ spec:
         &manifest,
         dir.path(),
         Path::new("helm"),
+        None,
         &Silent,
     )
     .await

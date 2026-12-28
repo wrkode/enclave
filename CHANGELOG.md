@@ -6,6 +6,20 @@ when it does.
 
 ## [Unreleased]
 
+### Added
+
+- Verification policies, given with `--policy` or `ENCLAVE_POLICY`: `add image`, the images
+  `add chart` finds, `sync` and `load` refuse images whose signatures do not satisfy the
+  policy, and `verify --policy` checks the stored images. Rules accept signatures made with
+  a public key or keyless through Sigstore (certificate identity and issuer), in the older
+  cosign format or as Sigstore bundles, and optionally attestations of named types.
+  Sigstore's public trusted root is built in.
+
+### Changed
+
+- An added image is written to the index together with its signatures and referrers, after
+  they have been fetched, instead of before them.
+
 ## [0.7.0] - 2026-12-28
 
 ### Added

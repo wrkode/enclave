@@ -5,13 +5,13 @@ use crate::error::{Error, Result};
 use crate::oci::{Descriptor, Document, Index, ANN_SUBJECT};
 use crate::registry_client::{RegistryClient, Remote};
 use crate::report::Reporter;
-use crate::store::{Entry, Kind, Store};
+use crate::store::{make_entry, Entry, Kind, Store};
 
-/// How many blobs fetching referrers moved, how many referrers are now stored, and how many
-/// of those the store did not hold before.
+/// What fetching referrers found: their entries, for the caller to record, how many of those
+/// the store does not hold yet, and how many blobs it moved.
 #[derive(Debug, Default)]
 pub struct Fetched {
-    pub referrers: usize,
+    pub entries: Vec<Entry>,
     pub added: usize,
     pub blobs_fetched: usize,
     pub blobs_reused: usize,
@@ -146,18 +146,19 @@ async fn store_referrer(
         .annotations
         .insert(ANN_SUBJECT.to_string(), subject.to_string());
     let name = entry_name(remote, &listed.digest);
-    let new = store.find(&name)?.is_none();
-    store.put_entry(&name, Kind::Referrer, descriptor)?;
-    fetched.referrers += 1;
-    if new {
+    if store.find(&name)?.is_none() {
         fetched.added += 1;
     }
+    fetched
+        .entries
+        .push(make_entry(&name, Kind::Referrer, descriptor)?);
     Ok(())
 }
 
-/// Fetches and stores the referrers of each subject, one level deep: referrers of referrers
-/// are not followed. A subject whose referrers cannot be read is reported and skipped.
-pub async fn add_referrers(
+/// Fetches the referrers of each subject, one level deep: referrers of referrers are not
+/// followed. Their blobs are stored; their entries are returned for the caller to record. A
+/// subject whose referrers cannot be read is reported and skipped.
+pub async fn fetch_referrers(
     store: &Store,
     client: &RegistryClient,
     remote: &Remote,
