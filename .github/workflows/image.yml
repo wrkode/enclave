@@ -9,6 +9,13 @@ on:
 permissions:
   contents: read
 
+# Runs for the same commit, such as the push to main and the release tag that follows it,
+# take turns. Pushed at the same time, their identical layers race in the registry and a
+# push can fail with "unknown blob".
+concurrency:
+  group: image-${{ github.sha }}
+  cancel-in-progress: false
+
 env:
   IMAGE: ghcr.io/${{ github.repository }}
 
