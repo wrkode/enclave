@@ -22,6 +22,7 @@ const INDEX_FILE: &str = "index.json";
 const LAYOUT_VERSION: &str = "1.0.0";
 const TMP_DIR: &str = "tmp";
 const LOCK_FILE: &str = "enclave.lock";
+const PARTIAL_DIR: &str = "partial";
 const MAX_REF_NAME_LEN: usize = 512;
 const MAX_INDEX_DEPTH: usize = 4;
 
@@ -346,6 +347,47 @@ impl Store {
             tmp,
             hasher: Hasher::new(),
             store: self.clone(),
+            written: 0,
+        })
+    }
+
+    /// Starts or resumes downloading a blob whose digest is known. The bytes go to
+    /// `tmp/partial/<hex>`, which outlives an interrupted download, and the bytes an earlier
+    /// attempt left there are hashed again, so [`AsyncBlobWriter::written`] says where to ask
+    /// the server to continue. A commit that finds the wrong digest or size deletes the file.
+    /// Another writer of the same blob in this process gets an ordinary temporary file.
+    pub async fn resumable_blob_writer(&self, digest: &Digest) -> Result<AsyncBlobWriter> {
+        let dir = self.root.join(TMP_DIR).join(PARTIAL_DIR);
+        fs::create_dir_all(&dir).map_err(|e| Error::path(&dir, e))?;
+        let path = dir.join(digest.hex());
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(&path)
+            .map_err(|e| Error::path(&path, e))?;
+        if file.try_lock().is_err() {
+            return self.async_blob_writer().await;
+        }
+        let mut hasher = Hasher::new();
+        let mut written = 0u64;
+        let mut buffer = vec![0u8; 256 * 1024];
+        loop {
+            let n = (&file)
+                .read(&mut buffer)
+                .map_err(|e| Error::path(&path, e))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buffer[..n]);
+            written += n as u64;
+        }
+        Ok(AsyncBlobWriter {
+            file: tokio::fs::File::from_std(file),
+            tmp: TempPath { path, armed: false },
+            hasher,
+            store: self.clone(),
+            written,
         })
     }
 
@@ -1000,6 +1042,7 @@ pub struct AsyncBlobWriter {
     tmp: TempPath,
     hasher: Hasher,
     store: Store,
+    written: u64,
 }
 
 impl AsyncBlobWriter {
@@ -1009,6 +1052,24 @@ impl AsyncBlobWriter {
             .await
             .map_err(|e| Error::path(&self.tmp.path, e))?;
         self.hasher.update(chunk);
+        self.written += chunk.len() as u64;
+        Ok(())
+    }
+
+    /// How many bytes the blob has so far, including any an earlier attempt left.
+    pub fn written(&self) -> u64 {
+        self.written
+    }
+
+    /// Discards the bytes so far, for a server that sends the whole blob again.
+    pub async fn restart(&mut self) -> Result<()> {
+        self.file
+            .flush()
+            .await
+            .and(self.file.set_len(0).await)
+            .map_err(|e| Error::path(&self.tmp.path, e))?;
+        self.hasher = Hasher::new();
+        self.written = 0;
         Ok(())
     }
 
@@ -1017,6 +1078,8 @@ impl AsyncBlobWriter {
         expected: Option<&Digest>,
         expected_size: Option<u64>,
     ) -> Result<(Digest, u64)> {
+        // Whatever happens now, the file is either renamed into place or useless.
+        self.tmp.armed = true;
         self.file
             .flush()
             .await

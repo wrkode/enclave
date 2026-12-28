@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use reqwest::header::{
-    HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, LINK, LOCATION,
-    WWW_AUTHENTICATE,
+    HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LINK,
+    LOCATION, RANGE, WWW_AUTHENTICATE,
 };
 use reqwest::{RequestBuilder, Response, StatusCode, Url};
 use serde::Deserialize;
@@ -21,12 +21,22 @@ use crate::oci::{
     MEDIA_OCI_INDEX,
 };
 use crate::reference::{api_host, Reference};
-use crate::store::Store;
+use crate::store::{AsyncBlobWriter, Store};
 
 const DIGEST_HEADER: &str = "Docker-Content-Digest";
 const SUBJECT_HEADER: &str = "OCI-Subject";
 const MAX_TAG_PAGES: usize = 100;
 const MAX_ERROR_DETAIL: usize = 300;
+// How many times a blob download is tried when the connection fails or the server answers
+// with a temporary error, counting from the last attempt that made progress.
+const BLOB_ATTEMPTS: u32 = 4;
+const RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// Where a blob download comes from: a registry, through its authentication, or a plain URL.
+enum Source<'a> {
+    Registry(&'a Remote),
+    Url(Url),
+}
 
 /// One repository on one registry, and whether to reach it without TLS.
 #[derive(Clone, Debug)]
@@ -354,7 +364,8 @@ impl RegistryClient {
         Ok(tags)
     }
 
-    /// Streams a blob into the store, verifying digest and size. Returns false when it was already there.
+    /// Streams a blob into the store, verifying digest and size. Returns false when it was
+    /// already there. An interrupted download is resumed, in this run or a later one.
     pub async fn pull_blob(
         &self,
         remote: &Remote,
@@ -365,20 +376,120 @@ impl RegistryClient {
             return Ok(false);
         }
         let url = format!("{}/blobs/{}", remote.base(), descriptor.digest);
-        let mut response = self
-            .send(remote, "pull", &url, || Ok(self.http.get(&url)))
-            .await?;
-        if !response.status().is_success() {
-            return Err(status_error(&url, response).await);
-        }
-        let mut writer = store.async_blob_writer().await?;
-        while let Some(chunk) = response.chunk().await.map_err(|e| Error::http(&url, e))? {
-            writer.write(&chunk).await?;
-        }
-        writer
-            .commit(Some(&descriptor.digest), Some(descriptor.size))
-            .await?;
+        self.fetch_blob(
+            &Source::Registry(remote),
+            &url,
+            store,
+            &descriptor.digest,
+            Some(descriptor.size),
+        )
+        .await?;
         Ok(true)
+    }
+
+    /// Downloads a blob whose digest is known into the store, resuming from the bytes an
+    /// earlier attempt left. A connection that fails, or a temporary error from the server,
+    /// is retried from where it stopped. Resumed bytes that turn out not to belong to the
+    /// blob are discarded and the blob is downloaded once more from the start.
+    async fn fetch_blob(
+        &self,
+        source: &Source<'_>,
+        url: &str,
+        store: &Store,
+        digest: &Digest,
+        size: Option<u64>,
+    ) -> Result<(Digest, u64)> {
+        let mut writer = store.resumable_blob_writer(digest).await?;
+        let mut resumed = writer.written() > 0;
+        let mut failures = 0;
+        loop {
+            let before = writer.written();
+            if let Err(e) = self.fetch_rest(source, url, &mut writer, size).await {
+                if writer.written() > before {
+                    failures = 0;
+                }
+                failures += 1;
+                if !is_temporary(&e) || failures >= BLOB_ATTEMPTS {
+                    return Err(e);
+                }
+                tokio::time::sleep(RETRY_DELAY * failures).await;
+                continue;
+            }
+            match writer.commit(Some(digest), size).await {
+                Err(Error::DigestMismatch { .. } | Error::SizeMismatch { .. }) if resumed => {
+                    resumed = false;
+                    writer = store.resumable_blob_writer(digest).await?;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    // Asks for the bytes after those the writer has and appends them. From a server that
+    // ignores the range and sends the whole blob, the bytes already kept are skipped, so a
+    // connection that fails again loses nothing; the digest check at the end confirms they
+    // matched. A server that sends a different range is asked once more for the whole blob.
+    async fn fetch_rest(
+        &self,
+        source: &Source<'_>,
+        url: &str,
+        writer: &mut AsyncBlobWriter,
+        size: Option<u64>,
+    ) -> Result<()> {
+        if size.is_some_and(|size| writer.written() > size) {
+            writer.restart().await?;
+        }
+        loop {
+            let offset = writer.written();
+            if size == Some(offset) && offset > 0 {
+                return Ok(());
+            }
+            let build = || {
+                let request = match source {
+                    Source::Registry(_) => self.http.get(url),
+                    Source::Url(parsed) => self.http.get(parsed.clone()),
+                };
+                Ok(if offset > 0 {
+                    request.header(RANGE, format!("bytes={offset}-"))
+                } else {
+                    request
+                })
+            };
+            let mut response = match source {
+                Source::Registry(remote) => self.send(remote, "pull", url, build).await?,
+                Source::Url(_) => build()?.send().await.map_err(|e| Error::http(url, e))?,
+            };
+            let status = response.status();
+            if offset > 0 && status == StatusCode::RANGE_NOT_SATISFIABLE {
+                // More bytes were kept than the blob has.
+                writer.restart().await?;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(status_error(url, response).await);
+            }
+            let mut skip = 0u64;
+            if offset > 0 && status != StatusCode::PARTIAL_CONTENT {
+                skip = offset;
+            } else if offset > 0 && range_start(&response) != Some(offset) {
+                writer.restart().await?;
+                continue;
+            }
+            while let Some(chunk) = response.chunk().await.map_err(|e| Error::http(url, e))? {
+                let skipped = skip.min(chunk.len() as u64);
+                skip -= skipped;
+                writer.write(&chunk[skipped as usize..]).await?;
+                if let Some(size) = size.filter(|size| writer.written() > *size) {
+                    writer.restart().await?;
+                    return Err(Error::Status {
+                        url: redact_url(url),
+                        status: status.as_u16(),
+                        detail: format!(": it sent more than the {size} bytes expected"),
+                    });
+                }
+            }
+            return Ok(());
+        }
     }
 
     pub async fn blob_exists(&self, remote: &Remote, digest: &Digest) -> Result<bool> {
@@ -487,7 +598,8 @@ impl RegistryClient {
         read_limited(response, limit, &shown).await
     }
 
-    /// Streams any URL into the store as a blob, checking the digest when one is known.
+    /// Streams any URL into the store as a blob. When the digest is known, it is checked and
+    /// an interrupted download is resumed as for [`RegistryClient::pull_blob`].
     pub async fn download(
         &self,
         url: &str,
@@ -497,6 +609,11 @@ impl RegistryClient {
     ) -> Result<(Digest, u64)> {
         let parsed = checked_url(url, plain_http)?;
         let shown = redact_url(url);
+        if let Some(expected) = expected {
+            return self
+                .fetch_blob(&Source::Url(parsed), &shown, store, expected, None)
+                .await;
+        }
         let mut response = self
             .http
             .get(parsed)
@@ -527,6 +644,28 @@ pub fn checked_url(url: &str, plain_http: bool) -> Result<Url> {
         "http" => Err(invalid("plain HTTP is only used with --plain-http")),
         _ => Err(invalid("only https and http URLs are supported")),
     }
+}
+
+// Whether trying again may succeed: the connection failed, or the server answered with an
+// error that says it is temporary.
+fn is_temporary(error: &Error) -> bool {
+    match error {
+        Error::Http { .. } => true,
+        Error::Status { status, .. } => matches!(status, 408 | 429 | 500..=599),
+        _ => false,
+    }
+}
+
+// The first byte position of a `Content-Range: bytes first-last/size` answer.
+fn range_start(response: &Response) -> Option<u64> {
+    header_text(response, CONTENT_RANGE.as_str())?
+        .trim()
+        .strip_prefix("bytes ")?
+        .split('-')
+        .next()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 fn sensitive_header(value: &str) -> Option<HeaderValue> {

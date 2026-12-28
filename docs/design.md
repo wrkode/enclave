@@ -26,6 +26,15 @@ then renamed to `blobs/sha256/<hex>`. The rename happens only if the digest, and
 one is known, match what the caller expected. A crash therefore leaves either a complete,
 verified blob or a stray temporary file, never a partial blob under a digest name.
 
+A download whose digest is known in advance (image blobs, and charts whose repository index
+gives a digest) is written to `tmp/partial/<hex>` instead, a name that outlives the command.
+If the connection fails, the download continues from the bytes already there with an HTTP
+`Range` request: up to three more times in the same run, and again in a later run, which
+hashes the kept bytes before asking for the rest. A server that ignores the range sends the
+whole blob, and the bytes already kept are skipped. Only the final digest decides: kept bytes
+that do not match are deleted and the blob is downloaded once more from the start. Garbage
+collection empties `tmp/`, partial downloads included.
+
 `index.json` is replaced the same way: written to a temporary file, flushed, renamed.
 
 Content goes in bottom-up: layers and configs first, then the manifest that refers to them,
