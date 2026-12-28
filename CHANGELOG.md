@@ -12,6 +12,8 @@ when it does.
   digest, continues from where it stopped instead of starting again. A failed connection is
   retried up to three more times in the same run, and the bytes already downloaded are kept
   under `tmp/partial/` for the next run.
+- Blobs are downloaded several at once: up to four by default, set with `--jobs` or
+  `ENCLAVE_JOBS`. A layer that several platforms share is downloaded once.
 
 ## [0.4.0] - 2026-12-28
 

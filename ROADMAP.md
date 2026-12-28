@@ -6,7 +6,8 @@ something, or to say that an item matters to you, open an issue.
 
 ## Next
 
-- **Parallel downloads.** Fetch several blobs at once.
+- **Parallel items.** Add several images, charts and files of a `sync` at once; their blobs
+  are already downloaded in parallel.
 - **Credential helpers.** Read credentials through `credsStore` and `credHelpers`, and support
   identity tokens, alongside the `auths` section read today.
 - **Referrers on sync.** Let `sync` look up referrers for an image it already has, so that a
