@@ -239,11 +239,15 @@ impl Credentials {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("cannot run {shown}: {e}"))?;
+        // A helper may finish without reading its input, for example when it has nothing for
+        // any registry; its exit status and output still say what it meant.
         if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(server.as_bytes())
-                .await
-                .map_err(|e| format!("cannot write to {shown}: {e}"))?;
+            match stdin.write_all(server.as_bytes()).await {
+                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+                    return Err(format!("cannot write to {shown}: {e}"));
+                }
+                _ => {}
+            }
         }
         let output = tokio::time::timeout(HELPER_TIMEOUT, child.wait_with_output())
             .await
