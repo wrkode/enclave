@@ -317,10 +317,19 @@ log options the signature was made with).
 
 ## Credentials and certificates
 
-Pulls are anonymous unless `~/.docker/config.json` (or `$DOCKER_CONFIG/config.json`) has an
-entry for the registry under `auths`, as `docker login` writes it when no credential helper is
-configured. Credentials are sent only to that registry or to the token endpoint it names, and
-are never printed.
+Credentials come from the Docker client configuration, `~/.docker/config.json` (or
+`$DOCKER_CONFIG/config.json`), as `docker login` writes it. When a registry asks for them:
+
+1. The credential helper named for it under `credHelpers`, or else the one named by
+   `credsStore`, is run as `docker-credential-<name> get`, once per registry and command.
+2. When no helper is named, it is not installed, or it has nothing for the registry, the
+   registry's entry under `auths` is used: a user name and password, or an identity token.
+3. Without either, enclave carries on without credentials, which is enough for public content.
+
+A helper that fails, or does not answer within a minute, stops the command with its message.
+A configured helper that is not installed is reported once when the command starts.
+Credentials are sent only to the registry they belong to or to the token endpoint it names,
+and are never printed.
 
 With `--tls-cert` and `--tls-key` (or `ENCLAVE_TLS_CERT` and `ENCLAVE_TLS_KEY`), both PEM, a
 server speaks HTTPS instead of plain HTTP. It reads both files again every minute, so a renewed
@@ -361,7 +370,6 @@ repository signed by a private authority, add that authority to the system store
   kubelet (through CRI) and Docker pull only the best match, so one platform is enough for
   them. containerd's own `ctr images pull` also asks for `linux/386` on an amd64 host, and for
   the older arm variants on an arm64 host.
-- Credential helpers (`credsStore`, `credHelpers`) and identity tokens are not supported.
 - Docker schema 1 manifests are not supported. Layers hosted outside the registry
   (foreign layers) are skipped with a warning.
 - `extract` writes files and charts; unpacking an image to a directory is not implemented.

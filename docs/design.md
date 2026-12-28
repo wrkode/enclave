@@ -290,8 +290,13 @@ index over the stored charts, so the server can be used with `helm pull --repo`.
 - **Read-only serving.** Both servers answer only `GET` and `HEAD`; every other method gets
   `405`. They open the store without creating or writing anything, so it can be mounted
   read-only.
-- **Credentials.** They are read from the Docker client configuration's `auths` section
-  only. The types holding them print as `<redacted>`, the authorization header is marked
+- **Credentials.** They come from the Docker client configuration: a credential helper
+  (`credHelpers` for the registry, else `credsStore`) is asked first, then the `auths` entry.
+  A helper is a program found on `PATH` as `docker-credential-<name>`, never a path from the
+  file; it is run only when a registry asks for credentials, once per registry, and what it
+  prints is not repeated in errors beyond the first line of a failure message. An identity
+  token is exchanged at the token endpoint with the OAuth2 refresh-token grant. The types
+  holding credentials print as `<redacted>`, the authorization header is marked
   sensitive, a credential is sent to the registry it belongs to or the token endpoint that
   registry names, and that endpoint must be HTTPS unless the registry itself was reached with
   `--plain-http`. URLs are stripped of user information and query strings before they appear

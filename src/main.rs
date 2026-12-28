@@ -241,6 +241,13 @@ fn client(jobs: u64) -> Result<RegistryClient> {
         Stderr.warn(&format!("{e}; continuing without credentials"));
         Credentials::anonymous()
     });
+    for helper in credentials.missing_helpers() {
+        Stderr.warn(&format!(
+            "the Docker configuration names the credential helper {helper:?}, but \
+             docker-credential-{helper} is not installed; registries it answers for use their \
+             auths entry or no credentials"
+        ));
+    }
     Ok(RegistryClient::new(credentials)?.with_parallel_downloads(jobs as usize))
 }
 

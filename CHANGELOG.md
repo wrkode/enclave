@@ -8,6 +8,13 @@ when it does.
 
 ### Added
 
+- Credentials from Docker credential helpers: the helper named for a registry under
+  `credHelpers`, or else the one named by `credsStore`, is asked before the `auths` entry.
+  A configured helper that is not installed is reported, and its registries fall back to
+  `auths` or no credentials.
+- Identity tokens, from `identitytoken` in `auths` or from a helper, are exchanged at the
+  registry's token endpoint for an access token.
+
 - `sync` adds several images, charts and files at once, as many as `--jobs` allows, and still
   reports them in the manifest's order.
 
