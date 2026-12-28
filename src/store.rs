@@ -209,6 +209,24 @@ impl Store {
         WriteLock::acquire(&self.root, waiting)
     }
 
+    /// Takes the store's lock shared, so that a command changing the store waits until this is
+    /// dropped, and this waits for one that is already running; `waiting` is as for
+    /// [`Store::open_locked`]. Nothing is written: when the store has no lock file, or the
+    /// lock cannot be taken, as on some read-only or network file systems, this returns `None`
+    /// and the caller reads without a lock.
+    pub fn read_lock(&self, waiting: impl FnOnce()) -> Option<ReadLock> {
+        let file = File::open(self.root.join(LOCK_FILE)).ok()?;
+        match file.try_lock_shared() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                waiting();
+                file.lock_shared().ok()?;
+            }
+            Err(fs::TryLockError::Error(_)) => return None,
+        }
+        Some(ReadLock { _file: file })
+    }
+
     /// Opens a store without writing anything, so it works from read-only media.
     pub fn open_existing(root: impl Into<PathBuf>) -> Result<Self> {
         let store = Store { root: root.into() };
@@ -887,8 +905,8 @@ fn sync_dir(dir: &Path) {
 
 /// The store's write lock: an exclusive lock on `enclave.lock` in the store's root, held until
 /// this is dropped or the process ends. Commands that change the store hold it for their whole
-/// run; readers take no lock. The file is never deleted, because a process that opened a
-/// deleted lock file and one that created its replacement would each hold a lock.
+/// run. The file is never deleted, because a process that opened a deleted lock file and one
+/// that created its replacement would each hold a lock.
 #[derive(Debug)]
 pub struct WriteLock {
     _file: File,
@@ -918,6 +936,13 @@ impl WriteLock {
         }
         Ok(WriteLock { _file: file })
     }
+}
+
+/// The store's lock taken shared, by a command that reads many blobs; see [`Store::read_lock`].
+/// Any number can be held at once, and none while the write lock is held.
+#[derive(Debug)]
+pub struct ReadLock {
+    _file: File,
 }
 
 /// A temporary file that is deleted unless it was renamed into place.
@@ -1392,5 +1417,64 @@ mod tests {
         drop(lock);
         assert!(store.root().join(LOCK_FILE).is_file());
         drop(store.lock(|| panic!("the lock was released")).unwrap());
+    }
+
+    #[test]
+    fn readers_share_the_lock_and_a_writer_waits_for_them() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (_dir, store) = new_store();
+        drop(store.lock(|| panic!("nothing else holds it")).unwrap());
+        let first = store.read_lock(|| panic!("readers share")).unwrap();
+        let second = store.read_lock(|| panic!("readers share")).unwrap();
+
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let writer_store = store.clone();
+        let writer = std::thread::spawn(move || {
+            let lock = writer_store.lock(|| waiting_tx.send(()).unwrap()).unwrap();
+            done_tx.send(()).unwrap();
+            drop(lock);
+        });
+        waiting_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        drop(first);
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the writer went ahead while a reader held the lock"
+        );
+        drop(second);
+        done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn a_reader_waits_for_a_writer() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (_dir, store) = new_store();
+        let write = store.lock(|| panic!("nothing else holds it")).unwrap();
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let reader_store = store.clone();
+        let reader = std::thread::spawn(move || {
+            let lock = reader_store.read_lock(|| waiting_tx.send(()).unwrap());
+            done_tx.send(lock.is_some()).unwrap();
+        });
+        waiting_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(write);
+        assert!(done_rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn without_a_lock_file_a_reader_goes_ahead_and_writes_nothing() {
+        let (_dir, store) = new_store();
+        assert!(store
+            .read_lock(|| panic!("there is nothing to wait for"))
+            .is_none());
+        assert!(!store.root().join(LOCK_FILE).exists());
     }
 }

@@ -38,8 +38,15 @@ such command says it is waiting and starts when the first ends, so two writers n
 other's update to `index.json`, and garbage collection never deletes a blob, or a temporary
 file under `tmp/`, that another command is still writing. A new store is created only after
 the lock is taken. The lock file stays in place; the operating system releases the lock when
-the command ends, however it ends. Readers (the servers, `list`, `verify`, `save`, `extract`
-and `copy`) take no lock and never write, so they work from read-only media.
+the command ends, however it ends.
+
+Commands that read many blobs (`verify`, `save`, `extract` and `copy`) take the same lock
+shared. They run alongside each other, but not alongside a command that changes the store:
+each waits for the other, so a removal never deletes a blob one of them is about to read.
+Readers never write, so they work from read-only media: when the store has no lock file, or
+the file system cannot lock it, they read without the lock. `list` reads `index.json` once,
+and the servers run for as long as they are needed, so neither takes the lock; every change is
+an atomic rename, so they always see a whole `index.json`.
 
 ### Removal
 
