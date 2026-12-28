@@ -449,6 +449,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "ring",
+ "rustls",
  "rustls-pki-types",
  "rustls-webpki",
  "semver",

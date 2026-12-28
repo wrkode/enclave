@@ -204,8 +204,8 @@ four blobs are downloaded at once, and `sync` adds up to four items at once; `--
 | `enclave verify` | Re-hashes every blob and checks that every reference resolves. Exits non-zero on any problem. |
 | `enclave save -o <archive>` | Writes the whole store as one tar+zstd archive. |
 | `enclave load <archive>` | Merges an archive into the store. |
-| `enclave serve registry [--listen 0.0.0.0:5000] [--log-requests] [--tls-cert crt --tls-key key]` | A read-only OCI registry over the store. |
-| `enclave serve files [--listen 0.0.0.0:8080] [--log-requests] [--tls-cert crt --tls-key key]` | Files by name, charts as `<name>-<version>.tgz`, a Helm repository index at `/index.yaml`, and a plain listing at `/`. |
+| `enclave serve registry [--listen 0.0.0.0:5000] [--log-requests] [--tls-cert crt --tls-key key [--client-ca ca [--client-crl crl]]]` | A read-only OCI registry over the store. |
+| `enclave serve files [--listen 0.0.0.0:8080] [--log-requests] [--tls-cert crt --tls-key key [--client-ca ca [--client-crl crl]]]` | Files by name, charts as `<name>-<version>.tgz`, a Helm repository index at `/index.yaml`, and a plain listing at `/`. |
 | `enclave extract <name> -o <dir> [--platform os/arch[/variant]]` | Writes a stored file or chart back to disk, or unpacks an image's filesystem into an empty directory. |
 | `enclave copy --to <host[:port][/prefix]> [--plain-http]` | Pushes everything to another registry, referrers after the images they are about. |
 
@@ -413,6 +413,35 @@ server speaks HTTPS instead of plain HTTP. It reads both files again every minut
 certificate is served without a restart; if they can't be read then, such as midway through a
 renewal, it keeps the one it has and tries again a minute later.
 
+### Client certificates
+
+Where the network alone should not decide who may read the store, add `--client-ca` (or
+`ENCLAVE_CLIENT_CA`), a PEM file with one or more CA certificates. A server with it completes
+the TLS handshake only with clients that present a certificate issued by one of them; others
+are refused before any request is read. A certificate that states what it is meant for must
+include client authentication. `--client-crl` (or `ENCLAVE_CLIENT_CRL`) adds PEM certificate
+revocation lists, so that a single certificate, such as one from a retired node, can be
+refused while the others go on working. Both files are read again every minute, like the
+server certificate, so a new list takes effect without a restart.
+
+```sh
+enclave serve registry --tls-cert tls.crt --tls-key tls.key \
+  --client-ca clients-ca.pem --client-crl clients.crl
+```
+
+containerd presents a client certificate per mirror in `hosts.toml`:
+
+```toml
+# /etc/containerd/certs.d/_default/hosts.toml
+[host."https://10.0.0.10:5000"]
+  capabilities = ["pull", "resolve"]
+  ca = "/etc/containerd/certs.d/enclave/ca.crt"
+  client = [["/etc/containerd/certs.d/enclave/node.crt", "/etc/containerd/certs.d/enclave/node.key"]]
+```
+
+Docker reads `client.cert` and `client.key` from `/etc/docker/certs.d/<host>:<port>/`, and
+Helm takes `--cert-file` and `--key-file` for a chart repository served by `serve files`.
+
 HTTPS servers are verified against the public certificate authorities built into the binary
 and, in addition, against the operating system's certificate store. For a registry or
 repository signed by a private authority, add that authority to the system store, or point
@@ -420,8 +449,9 @@ repository signed by a private authority, add that authority to the system store
 
 ## Limits of this version
 
-- The servers do no authentication: anyone who can reach them can read everything in the
-  store.
+- Without `--client-ca`, the servers do no authentication: anyone who can reach them can read
+  everything in the store. With it, a client is either let in to everything or refused; there
+  is no access per item, and requests are not logged with the client's identity.
 - Commands that change the store run one at a time: a second `add`, `sync`, `remove` or `load`
   on the same store waits for the first to finish. `verify`, `save`, `extract` and `copy` wait
   for such a command too, and it waits for them. The servers and `list` never wait. The waits

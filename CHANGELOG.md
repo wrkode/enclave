@@ -6,6 +6,12 @@ when it does.
 
 ## [Unreleased]
 
+### Added
+
+- `serve registry` and `serve files` take `--client-ca`: with it, only clients presenting a
+  certificate issued by one of the given authorities complete the TLS handshake.
+  `--client-crl` refuses revoked client certificates. Both are read again every minute.
+
 ## [0.8.0] - 2026-12-28
 
 ### Added

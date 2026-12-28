@@ -217,6 +217,12 @@ struct TlsArgs {
     /// The PEM private key of --tls-cert
     #[arg(long, requires = "tls_cert", env = "ENCLAVE_TLS_KEY")]
     tls_key: Option<PathBuf>,
+    /// Let in only clients with a certificate issued by one of these PEM CA certificates
+    #[arg(long, requires = "tls_cert", env = "ENCLAVE_CLIENT_CA")]
+    client_ca: Option<PathBuf>,
+    /// PEM certificate revocation lists for the client certificates
+    #[arg(long, requires = "client_ca", env = "ENCLAVE_CLIENT_CRL")]
+    client_crl: Option<PathBuf>,
 }
 
 impl TlsArgs {
@@ -224,6 +230,8 @@ impl TlsArgs {
         Some(serve::TlsFiles {
             cert: self.tls_cert?,
             key: self.tls_key?,
+            client_ca: self.client_ca,
+            client_crl: self.client_crl,
         })
     }
 }
