@@ -206,12 +206,30 @@ four blobs are downloaded at once, and `sync` adds up to four items at once; `--
 | `enclave load <archive>` | Merges an archive into the store. |
 | `enclave serve registry [--listen 0.0.0.0:5000] [--log-requests] [--tls-cert crt --tls-key key]` | A read-only OCI registry over the store. |
 | `enclave serve files [--listen 0.0.0.0:8080] [--log-requests] [--tls-cert crt --tls-key key]` | Files by name, charts as `<name>-<version>.tgz`, a Helm repository index at `/index.yaml`, and a plain listing at `/`. |
-| `enclave extract <name> -o <dir>` | Writes a stored file or chart back to disk. |
+| `enclave extract <name> -o <dir> [--platform os/arch[/variant]]` | Writes a stored file or chart back to disk, or unpacks an image's filesystem into an empty directory. |
 | `enclave copy --to <host[:port][/prefix]> [--plain-http]` | Pushes everything to another registry, referrers after the images they are about. |
 
 `remove` and `extract` accept an item's full name as `list` prints it, an image the way you
 would pull it (`busybox:1.36`, `library/busybox:1.36`), or a chart name when only one version
 is stored.
+
+### Unpacking an image
+
+`enclave extract <image> -o <dir>` writes the filesystem a container of the image would start
+from: its layers applied in order, with the files they delete removed. The directory must be
+empty or not exist yet. When the store holds more than one platform of the image, choose one
+with `--platform`; there is no default taken from the machine enclave runs on.
+
+```sh
+enclave extract alpine:3.21 --platform linux/arm64 -o rootfs
+```
+
+Each layer's digest is checked as it is read, and a failure leaves the directory empty. Paths
+in a layer that point outside the image are refused, and symbolic links are followed as the
+image would see them, so nothing is written outside the directory. File owners from the image
+are applied only when enclave runs as root; otherwise the files belong to the user running it,
+and setuid and setgid bits are left off. Device files and named pipes are not created, and are
+listed as warnings.
 
 ### Finding a chart's images
 
@@ -376,7 +394,9 @@ repository signed by a private authority, add that authority to the system store
   the older arm variants on an arm64 host.
 - Docker schema 1 manifests are not supported. Layers hosted outside the registry
   (foreign layers) are skipped with a warning.
-- `extract` writes files and charts; unpacking an image to a directory is not implemented.
+- Unpacking an image does not apply extended attributes, such as file capabilities, and does
+  not create device files. On a file system that ignores case, as macOS does by default, two
+  names in an image that differ only in case end up as one file.
 - `sync` removes items only when asked with `--prune`, and then only if every listed item
   synced.
 

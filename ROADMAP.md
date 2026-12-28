@@ -10,8 +10,6 @@ Nothing at the moment. Items move here from Later when work on them starts.
 
 ## Later
 
-- **Unpacking images.** `extract` writing an image's filesystem to a directory, as it already
-  does for files and charts.
 - **Optional verification.** Checking signatures against a key or a policy when content is
   added or loaded, for sites that want enclave to refuse what does not verify. Carrying
   signatures unverified stays the default.
