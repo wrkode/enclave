@@ -333,8 +333,9 @@ repository signed by a private authority, add that authority to the system store
 
 - The servers do no authentication: anyone who can reach them can read everything in the
   store.
-- One writer at a time. The store is safe against interrupted writes, but two `add` commands
-  running together can overwrite each other's `index.json` update.
+- Commands that change the store run one at a time: a second `add`, `sync`, `remove` or `load`
+  on the same store waits for the first to finish. The wait relies on file locking, which
+  network file systems may not provide.
 - Downloads are sequential and an interrupted blob download starts again from zero.
 - Signatures and other referrers are stored and served, not verified: enclave does not check
   a signature against a key or a policy, it carries it so the site can.

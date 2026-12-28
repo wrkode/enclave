@@ -6,8 +6,6 @@ something, or to say that an item matters to you, open an issue.
 
 ## Next
 
-- **Safe concurrent writes.** A lock on the store, so that two `add` or `sync` commands
-  running together wait for each other instead of one losing the other's `index.json` update.
 - **Faster, resumable downloads.** Fetch several blobs at once, and resume an interrupted blob
   download instead of starting it again from zero.
 - **Credential helpers.** Read credentials through `credsStore` and `credHelpers`, and support

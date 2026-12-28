@@ -21,6 +21,7 @@ const LAYOUT_FILE: &str = "oci-layout";
 const INDEX_FILE: &str = "index.json";
 const LAYOUT_VERSION: &str = "1.0.0";
 const TMP_DIR: &str = "tmp";
+const LOCK_FILE: &str = "enclave.lock";
 const MAX_REF_NAME_LEN: usize = 512;
 const MAX_INDEX_DEPTH: usize = 4;
 
@@ -188,6 +189,24 @@ impl Store {
             store.write_index(&Index::empty())?;
         }
         Ok(store)
+    }
+
+    /// Opens the store at `root` as [`Store::open`] does, after taking its write lock, so that
+    /// creating a new layout cannot race another writer. `waiting` is called once if another
+    /// process holds the lock, before waiting for it.
+    pub fn open_locked(
+        root: impl Into<PathBuf>,
+        waiting: impl FnOnce(),
+    ) -> Result<(Self, WriteLock)> {
+        let root = root.into();
+        fs::create_dir_all(&root).map_err(|e| Error::path(&root, e))?;
+        let lock = WriteLock::acquire(&root, waiting)?;
+        Ok((Store::open(root)?, lock))
+    }
+
+    /// Takes the write lock of an open store; `waiting` is as for [`Store::open_locked`].
+    pub fn lock(&self, waiting: impl FnOnce()) -> Result<WriteLock> {
+        WriteLock::acquire(&self.root, waiting)
     }
 
     /// Opens a store without writing anything, so it works from read-only media.
@@ -866,6 +885,41 @@ fn sync_dir(dir: &Path) {
     }
 }
 
+/// The store's write lock: an exclusive lock on `enclave.lock` in the store's root, held until
+/// this is dropped or the process ends. Commands that change the store hold it for their whole
+/// run; readers take no lock. The file is never deleted, because a process that opened a
+/// deleted lock file and one that created its replacement would each hold a lock.
+#[derive(Debug)]
+pub struct WriteLock {
+    _file: File,
+}
+
+impl WriteLock {
+    fn acquire(root: &Path, waiting: impl FnOnce()) -> Result<Self> {
+        let path = root.join(LOCK_FILE);
+        // Locking needs no write access to the file, only to the directory when it is created,
+        // which is what every other change to the store needs too.
+        let file = match File::open(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path),
+            opened => opened,
+        }
+        .map_err(|e| Error::path(&path, e))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                waiting();
+                file.lock().map_err(|e| Error::path(&path, e))?;
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(Error::path(&path, e)),
+        }
+        Ok(WriteLock { _file: file })
+    }
+}
+
 /// A temporary file that is deleted unless it was renamed into place.
 struct TempPath {
     path: PathBuf,
@@ -1275,5 +1329,68 @@ mod tests {
         fs::write(tmp.join("stale"), b"partial download").unwrap();
         store.gc().unwrap();
         assert_eq!(tmp_files(&store), 0);
+    }
+
+    #[test]
+    fn a_second_writer_waits_until_the_first_is_done() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let (_store, first) =
+            Store::open_locked(&root, || panic!("nothing else holds it")).unwrap();
+
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let second_root = root.clone();
+        let second = std::thread::spawn(move || {
+            let (store, lock) =
+                Store::open_locked(&second_root, || waiting_tx.send(()).unwrap()).unwrap();
+            done_tx.send(()).unwrap();
+            drop(lock);
+            store
+        });
+
+        waiting_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the second writer went ahead while the first held the lock"
+        );
+        drop(first);
+        done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let store = second.join().unwrap();
+        assert!(store.entries().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_file_the_writer_cannot_write_still_locks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, store) = new_store();
+        drop(store.lock(|| panic!("nothing else holds it")).unwrap());
+        let path = store.root().join(LOCK_FILE);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        let first = store.lock(|| panic!("nothing else holds it")).unwrap();
+        let mut waited = false;
+        let second = File::open(&path).unwrap();
+        assert!(matches!(
+            second.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(first);
+        drop(store.lock(|| waited = true).unwrap());
+        assert!(!waited);
+    }
+
+    #[test]
+    fn an_open_store_can_be_locked_and_the_lock_file_stays() {
+        let (_dir, store) = new_store();
+        let lock = store.lock(|| panic!("nothing else holds it")).unwrap();
+        store.gc().unwrap();
+        drop(lock);
+        assert!(store.root().join(LOCK_FILE).is_file());
+        drop(store.lock(|| panic!("the lock was released")).unwrap());
     }
 }

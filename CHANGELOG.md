@@ -6,6 +6,12 @@ when it does.
 
 ## [Unreleased]
 
+### Changed
+
+- Commands that change the store (`add`, `sync`, `remove` and `load`) take a lock on it, held
+  in the file `enclave.lock` in the store's root. A second such command on the same store
+  waits for the first to finish instead of losing its update. Readers do not wait.
+
 ## [0.3.1] - 2026-12-28
 
 ### Changed
