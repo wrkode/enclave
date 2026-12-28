@@ -10,6 +10,9 @@ A release is cut from `main` by pushing a tag `v<version>`. Two workflows run on
   `ghcr.io/wrkode/enclave:<version>`, and records signed build provenance for it in the
   registry.
 
+The `image` run on a tag waits for any `image` run still building the same commit from
+`main`, so it can start a few minutes after the tag is pushed.
+
 ## Steps
 
 1. Open a pull request that:
