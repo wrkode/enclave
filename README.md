@@ -11,7 +11,7 @@ serves it where there is no network: as a read-only container registry and as a 
 It is one self-contained binary with no runtime dependencies, meant to be small enough to
 embed in an operating system image for an edge node.
 
-The current release is 0.4.0. The store format is the OCI image layout, so other OCI tools
+The current release is 0.5.0. The store format is the OCI image layout, so other OCI tools
 can read it. Until 1.0 the command line and the manifest format may still change; each release
 lists what changed in [CHANGELOG.md](CHANGELOG.md).
 
@@ -35,7 +35,7 @@ Pick one:
 - **A release binary**, static and with no dependencies, for Linux on x86_64 or ARM64:
 
   ```sh
-  version=0.4.0
+  version=0.5.0
   arch=$(uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
   curl -LO https://github.com/wrkode/enclave/releases/download/v$version/enclave-$version-linux-$arch
   curl -LO https://github.com/wrkode/enclave/releases/download/v$version/SHA256SUMS
@@ -43,13 +43,13 @@ Pick one:
   sudo install -m 0755 enclave-$version-linux-$arch /usr/local/bin/enclave
   ```
 
-- **The container image**, for both architectures: `ghcr.io/wrkode/enclave:0.4.0`
+- **The container image**, for both architectures: `ghcr.io/wrkode/enclave:0.5.0`
   (see [The container image](#the-container-image)).
 
 - **From source**, with Rust 1.89 or newer:
 
   ```sh
-  cargo install --locked --git https://github.com/wrkode/enclave --tag v0.4.0
+  cargo install --locked --git https://github.com/wrkode/enclave --tag v0.5.0
   ```
 
 Then follow [the walkthrough](#a-two-minute-walkthrough).
@@ -61,8 +61,8 @@ binaries are built from. The binaries and the image carry signed build provenanc
 the [GitHub CLI](https://cli.github.com/) checks against this repository's release workflow:
 
 ```sh
-gh attestation verify enclave-0.4.0-linux-amd64 --repo wrkode/enclave
-gh attestation verify oci://ghcr.io/wrkode/enclave:0.4.0 --repo wrkode/enclave
+gh attestation verify enclave-0.5.0-linux-amd64 --repo wrkode/enclave
+gh attestation verify oci://ghcr.io/wrkode/enclave:0.5.0 --repo wrkode/enclave
 ```
 
 ## Platforms
@@ -90,11 +90,11 @@ operating system image.
 
 `ghcr.io/wrkode/enclave` is a multi-architecture image holding only the binary and a CA
 bundle. It runs as user 65532 with the store at `/store`, and its entrypoint is `enclave`.
-Tags: the version for every release (`0.4.0`), and `main` and the commit hash for every push
+Tags: the version for every release (`0.5.0`), and `main` and the commit hash for every push
 to `main`. Use a version tag for anything you depend on; `main` moves with development.
 
 ```sh
-docker run --rm -v "$PWD/store":/store -p 5000:5000 ghcr.io/wrkode/enclave:0.4.0 serve registry
+docker run --rm -v "$PWD/store":/store -p 5000:5000 ghcr.io/wrkode/enclave:0.5.0 serve registry
 ```
 
 That is the form to run as a regional mirror in a cluster: mount the store as a volume,

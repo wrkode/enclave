@@ -6,6 +6,8 @@ when it does.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
 ### Added
 
 - An interrupted download of an image blob, or of a chart whose repository index gives its
@@ -91,7 +93,8 @@ The first published release.
 - Static Linux binaries for amd64 and arm64 with a `SHA256SUMS` file, and a multi-architecture
   image, `ghcr.io/wrkode/enclave`.
 
-[Unreleased]: https://github.com/wrkode/enclave/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/wrkode/enclave/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/wrkode/enclave/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/wrkode/enclave/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/wrkode/enclave/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/wrkode/enclave/compare/v0.2.0...v0.3.0
