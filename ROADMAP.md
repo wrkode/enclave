@@ -6,8 +6,6 @@ something, or to say that an item matters to you, open an issue.
 
 ## Next
 
-- **Credential helpers.** Read credentials through `credsStore` and `credHelpers`, and support
-  identity tokens, alongside the `auths` section read today.
 - **Referrers on sync.** Let `sync` look up referrers for an image it already has, so that a
   signature made after the image was added is picked up without a separate `add image`.
 

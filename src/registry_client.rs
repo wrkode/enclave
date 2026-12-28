@@ -13,7 +13,7 @@ use reqwest::header::{
 use reqwest::{RequestBuilder, Response, StatusCode, Url};
 use serde::Deserialize;
 
-use crate::credentials::Credentials;
+use crate::credentials::{Credential, Credentials};
 use crate::digest::Digest;
 use crate::error::{redact_url, Error, Result};
 use crate::oci::{
@@ -181,7 +181,7 @@ impl RegistryClient {
             registry: remote.registry.clone(),
             reason,
         };
-        let credential = self.credentials.for_registry(&remote.registry);
+        let credential = self.credentials.lookup(&remote.registry).await?;
 
         if let Some(bearer) = challenges.iter().find(|c| c.scheme == "bearer") {
             let realm = bearer
@@ -195,21 +195,40 @@ impl RegistryClient {
             if !allowed {
                 return Err(auth_error("the token endpoint is not HTTPS".to_string()));
             }
-            {
-                let mut query = url.query_pairs_mut();
-                if let Some(service) = bearer.params.get("service") {
-                    query.append_pair("service", service);
-                }
-                query.append_pair(
-                    "scope",
-                    &format!("repository:{}:{actions}", remote.repository),
-                );
-            }
+            let service = bearer.params.get("service");
+            let scope = format!("repository:{}:{actions}", remote.repository);
             let shown = redact_url(url.as_str());
-            let mut request = self.http.get(url);
-            if let Some(credential) = credential {
-                request = request.basic_auth(&credential.username, Some(&credential.password));
-            }
+            let request = match &credential {
+                // The OAuth2 refresh-token grant, as the Docker client sends it.
+                Some(Credential::IdentityToken(token)) => {
+                    let mut form = vec![
+                        ("grant_type", "refresh_token"),
+                        ("refresh_token", token.as_str()),
+                        ("scope", scope.as_str()),
+                        ("client_id", "enclave"),
+                    ];
+                    if let Some(service) = service {
+                        form.push(("service", service.as_str()));
+                    }
+                    self.http.post(url).form(&form)
+                }
+                _ => {
+                    {
+                        let mut query = url.query_pairs_mut();
+                        if let Some(service) = service {
+                            query.append_pair("service", service);
+                        }
+                        query.append_pair("scope", &scope);
+                    }
+                    let request = self.http.get(url);
+                    match &credential {
+                        Some(Credential::Password { username, password }) => {
+                            request.basic_auth(username, Some(password))
+                        }
+                        _ => request,
+                    }
+                }
+            };
             let response = request.send().await.map_err(|e| Error::http(&shown, e))?;
             if !response.status().is_success() {
                 return Err(auth_error(format!(
@@ -225,17 +244,27 @@ impl RegistryClient {
             let body = read_limited(response, MAX_MANIFEST_BYTES, &shown).await?;
             let token = serde_json::from_slice::<TokenResponse>(&body)
                 .ok()
-                .and_then(|t| t.token.or(t.access_token))
+                .and_then(|t| t.access_token.or(t.token))
                 .ok_or_else(|| auth_error("the token endpoint returned no token".to_string()))?;
             return sensitive_header(&format!("Bearer {token}"))
                 .ok_or_else(|| auth_error("the token is not a valid header value".to_string()));
         }
 
         if challenges.iter().any(|c| c.scheme == "basic") {
-            let credential = credential.ok_or_else(|| {
-                auth_error("it asks for credentials and none are configured for it".to_string())
-            })?;
-            let pair = format!("{}:{}", credential.username, credential.password);
+            let (username, password) =
+                match credential {
+                    Some(Credential::Password { username, password }) => (username, password),
+                    Some(Credential::IdentityToken(_)) => return Err(auth_error(
+                        "it asks for a password and only an identity token is configured for it"
+                            .to_string(),
+                    )),
+                    None => {
+                        return Err(auth_error(
+                            "it asks for credentials and none are configured for it".to_string(),
+                        ))
+                    }
+                };
+            let pair = format!("{username}:{password}");
             let encoded = base64::engine::general_purpose::STANDARD.encode(pair);
             return sensitive_header(&format!("Basic {encoded}")).ok_or_else(|| {
                 auth_error("the credentials are not a valid header value".to_string())
