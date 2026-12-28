@@ -6,8 +6,13 @@ when it does.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
 ### Added
 
+- Releases carry an SPDX SBOM, and signed SLSA build provenance for the binaries and the
+  container image, checked with `gh attestation verify`. `docs/releasing.md` describes how a
+  release is made and checked.
 - A security policy, a contributing guide, and issue and pull request templates.
 - CI builds and tests with the minimum supported Rust version and checks the
   documentation.
@@ -54,5 +59,6 @@ The first published release.
 - Static Linux binaries for amd64 and arm64 with a `SHA256SUMS` file, and a multi-architecture
   image, `ghcr.io/wrkode/enclave`.
 
-[Unreleased]: https://github.com/wrkode/enclave/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/wrkode/enclave/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/wrkode/enclave/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/wrkode/enclave/releases/tag/v0.2.0
