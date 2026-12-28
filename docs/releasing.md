@@ -24,8 +24,8 @@ A release is cut from `main` by pushing a tag `v<version>`. Two workflows run on
 
    ```sh
    git fetch origin
-   git tag -a v0.3.0 -m "enclave 0.3.0" origin/main
-   git push origin v0.3.0
+   git tag -a v0.3.1 -m "enclave 0.3.1" origin/main
+   git push origin v0.3.1
    ```
 
    The `release` workflow refuses a tag that does not match the version in `Cargo.toml`.
@@ -33,7 +33,7 @@ A release is cut from `main` by pushing a tag `v<version>`. Two workflows run on
 4. When both workflows have finished, check what was published:
 
    ```sh
-   version=0.3.0
+   version=0.3.1
    base=https://github.com/wrkode/enclave/releases/download/v$version
    for arch in amd64 arm64; do curl -LO $base/enclave-$version-linux-$arch; done
    curl -LO $base/enclave-$version.spdx.json
