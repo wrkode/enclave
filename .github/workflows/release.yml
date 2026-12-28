@@ -61,15 +61,49 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      # Signing the provenance and SBOM attestations with the workflow's identity.
+      id-token: write
+      attestations: write
     steps:
+      - name: Name the version
+        run: echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ env.TAG }}
+          path: source
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
 
+      # The SBOM lists the crates in Cargo.lock, which are what the binaries are built from.
+      - name: Write the SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          file: source/Cargo.lock
+          format: spdx-json
+          output-file: dist/enclave-${{ env.VERSION }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
       - name: Write the checksums
         working-directory: dist
-        run: sha256sum enclave-*-linux-* | tee SHA256SUMS
+        run: sha256sum enclave-*-linux-* enclave-*.spdx.json | tee SHA256SUMS
+
+      # Signed SLSA provenance for each binary, kept by GitHub and checked with
+      # `gh attestation verify <file> --repo <owner>/<repo>`.
+      - name: Attest the build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/enclave-*-linux-*
+
+      - name: Attest the SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: dist/enclave-*-linux-*
+          sbom-path: dist/enclave-${{ env.VERSION }}.spdx.json
 
       # Uploading with --clobber lets a manual run repair the assets of an existing release.
       - name: Publish the release
@@ -80,4 +114,4 @@ jobs:
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
           fi
-          gh release upload "$TAG" dist/enclave-*-linux-* dist/SHA256SUMS --clobber
+          gh release upload "$TAG" dist/enclave-*-linux-* dist/enclave-*.spdx.json dist/SHA256SUMS --clobber
