@@ -3,6 +3,8 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+use futures_util::future::BoxFuture;
+use futures_util::stream::{self, StreamExt};
 use serde::Deserialize;
 
 use crate::chart::{add_chart, ChartOptions};
@@ -173,7 +175,8 @@ impl SyncReport {
 }
 
 /// Brings the store up to what the manifest lists. Items already stored are not fetched again,
-/// and one failing item does not stop the others.
+/// and one failing item does not stop the others. Up to as many items as the client downloads
+/// blobs at once are added together; the report lists them in the manifest's order.
 pub async fn sync(
     store: &Store,
     client: &RegistryClient,
@@ -182,7 +185,15 @@ pub async fn sync(
     helm: &Path,
     out: &dyn Reporter,
 ) -> Result<SyncReport> {
-    let mut report = SyncReport::default();
+    // What each name held before the sync, for telling a re-read local file that did not change.
+    let before: HashMap<String, Digest> = store
+        .entries()?
+        .into_iter()
+        .map(|e| (e.name, e.descriptor.digest))
+        .collect();
+    let before = &before;
+
+    let mut items: Vec<BoxFuture<'_, SyncReport>> = Vec::new();
 
     for image in &manifest.spec.images {
         let options = ImageOptions {
@@ -192,10 +203,14 @@ pub async fn sync(
             skip_if_present: true,
         };
         let reference = Reference::parse(&image.reference)?;
-        match add_image(store, client, &reference, &options, out).await {
-            Ok(outcome) => report.record(&outcome.name, outcome.already_present),
-            Err(e) => report.failed.push((image.reference.clone(), e.to_string())),
-        }
+        items.push(Box::pin(async move {
+            let mut report = SyncReport::default();
+            match add_image(store, client, &reference, &options, out).await {
+                Ok(outcome) => report.record(&outcome.name, outcome.already_present),
+                Err(e) => report.failed.push((image.reference.clone(), e.to_string())),
+            }
+            report
+        }));
     }
 
     for chart in &manifest.spec.charts {
@@ -207,14 +222,18 @@ pub async fn sync(
         options.helm = helm.to_path_buf();
         options.image.platforms = parse_platforms(&chart.platforms)?;
         options.image.plain_http = chart.plain_http;
-        match add_chart(store, client, &chart.name, &options, out).await {
-            Ok(outcome) => {
-                report.record(&outcome.name, outcome.already_present);
-                report.added.extend(outcome.images);
-                report.failed.extend(outcome.image_failures);
+        items.push(Box::pin(async move {
+            let mut report = SyncReport::default();
+            match add_chart(store, client, &chart.name, &options, out).await {
+                Ok(outcome) => {
+                    report.record(&outcome.name, outcome.already_present);
+                    report.added.extend(outcome.images);
+                    report.failed.extend(outcome.image_failures);
+                }
+                Err(e) => report.failed.push((chart.name.clone(), e.to_string())),
             }
-            Err(e) => report.failed.push((chart.name.clone(), e.to_string())),
-        }
+            report
+        }));
     }
 
     for file in &manifest.spec.files {
@@ -228,23 +247,35 @@ pub async fn sync(
             plain_http: file.plain_http,
             skip_if_present: true,
         };
-        let before: HashMap<String, Digest> = store
-            .entries()?
-            .into_iter()
-            .map(|e| (e.name, e.descriptor.digest))
-            .collect();
-        match add_file(store, client, &source, &options).await {
-            Ok(outcome) => {
-                // A local file is re-read every time; it counts as present when its digest did not move.
-                let unchanged =
-                    outcome.already_present || before.get(&outcome.name) == Some(&outcome.digest);
-                report.record(&outcome.name, unchanged);
+        items.push(Box::pin(async move {
+            let mut report = SyncReport::default();
+            match add_file(store, client, &source, &options).await {
+                Ok(outcome) => {
+                    // A local file is re-read every time; it counts as present when its digest
+                    // did not move.
+                    let unchanged = outcome.already_present
+                        || before.get(&outcome.name) == Some(&outcome.digest);
+                    report.record(&outcome.name, unchanged);
+                }
+                Err(e) => {
+                    let label = file.name.clone().or(file.path.clone()).unwrap_or_default();
+                    report.failed.push((label, e.to_string()));
+                }
             }
-            Err(e) => {
-                let label = file.name.clone().or(file.path.clone()).unwrap_or_default();
-                report.failed.push((label, e.to_string()));
-            }
-        }
+            report
+        }));
+    }
+
+    // `buffered` starts the items in order and yields their reports in that order.
+    let parts: Vec<SyncReport> = stream::iter(items)
+        .buffered(client.parallel_downloads())
+        .collect()
+        .await;
+    let mut report = SyncReport::default();
+    for part in parts {
+        report.added.extend(part.added);
+        report.present.extend(part.present);
+        report.failed.extend(part.failed);
     }
     Ok(report)
 }

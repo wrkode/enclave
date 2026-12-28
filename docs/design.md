@@ -122,6 +122,13 @@ once, and then each manifest is stored: as everywhere in the store, a manifest g
 after everything it refers to. How many downloads run at once is one limit for the whole
 command (`--jobs`, four by default), shared by images, signatures, referrers and charts.
 
+`sync` adds as many items at once as that limit, starting them in the order the manifest
+lists them and reporting them in that order. Inside the process, each rewrite of `index.json`
+reads, changes and writes the file while holding a lock, so items finishing together keep each
+other's entries. Two items that would change the same entry, such as one image listed twice
+with different platforms, take turns in the order they asked, so the second sees what the
+first stored and widens its platforms instead of replacing them.
+
 A filter drops only the index entries that name a concrete platform it does not select.
 Everything else is kept with all of its blobs:
 

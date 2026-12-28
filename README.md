@@ -188,7 +188,8 @@ curl -O http://localhost:8080/install.sh
 ```
 
 The store lives in `./store` unless `--store <dir>` or `ENCLAVE_STORE` says otherwise. Up to
-four blobs are downloaded at once; `--jobs <n>` or `ENCLAVE_JOBS` changes that, from 1 to 64.
+four blobs are downloaded at once, and `sync` adds up to four items at once; `--jobs <n>` or
+`ENCLAVE_JOBS` changes both, from 1 to 64.
 
 ## Commands
 
@@ -224,7 +225,8 @@ not found either way; list those in the manifest.
 
 `enclave sync -f site.yaml` brings the store up to what the file lists. It is idempotent:
 items already in the store, complete, are not fetched again, so a second run needs no network.
-One failing item is reported and does not stop the rest.
+One failing item is reported and does not stop the rest. Several items are added at once, and
+the result lists them in the file's order.
 
 ```yaml
 apiVersion: enclave.wrkode.dev/v1alpha1
@@ -338,8 +340,8 @@ repository signed by a private authority, add that authority to the system store
   on the same store waits for the first to finish. `verify`, `save`, `extract` and `copy` wait
   for such a command too, and it waits for them. The servers and `list` never wait. The waits
   rely on file locking, which network file systems may not provide.
-- Blobs of one image, chart or signature are downloaded several at once, but images, charts
-  and files are added one after another. An interrupted download of an image blob, or of a
+- Blobs are downloaded several at once, and so are the items of a `sync`, but the images a
+  chart deploys are added one after another. An interrupted download of an image blob, or of a
   chart whose repository index gives its digest, continues from where it stopped, in the same
   run or the next; a file added from a URL starts again from zero, because its digest is not
   known in advance.

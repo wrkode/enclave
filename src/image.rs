@@ -6,7 +6,7 @@ use crate::oci::{Descriptor, Document, Manifest, Platform, ANN_PLATFORMS, ANN_SU
 use crate::reference::Reference;
 use crate::referrers::add_referrers;
 use crate::registry_client::{FetchedManifest, RegistryClient, Remote};
-use crate::report::Reporter;
+use crate::report::{Labelled, Reporter};
 use crate::store::{Entry, Kind, Store};
 
 #[derive(Clone, Debug)]
@@ -80,6 +80,9 @@ pub async fn add_image(
     out: &dyn Reporter,
 ) -> Result<ImageOutcome> {
     let name = reference.canonical();
+    let _claim = store.claim_name(&name).await;
+    let labelled = Labelled::new(&name, out);
+    let out = &labelled;
     if options.skip_if_present && is_present(store, reference, &options.platforms)? {
         let digest = store
             .find(&name)?
@@ -101,7 +104,7 @@ pub async fn add_image(
         .manifest(&remote, &reference.identifier())
         .await?
         .ok_or_else(|| Error::NotFound(format!("{name} (the registry has no such image)")))?;
-    out.info(&format!("{name}: resolved to {}", top.digest));
+    out.info(&format!("resolved to {}", top.digest));
 
     let mut counters = Counters::default();
     let filtered = pull_tree(
@@ -136,7 +139,7 @@ pub async fn add_image(
         counters.reused += fetched.blobs_reused;
         referrers = fetched.referrers;
         if referrers > 0 {
-            out.info(&format!("  {referrers} referrer(s) stored"));
+            out.info(&format!("{referrers} referrer(s) stored"));
         }
     }
     // A tag that moved leaves the signatures and referrers of its old digest without a subject.
@@ -287,7 +290,7 @@ async fn child_manifest<'a>(
     match Document::parse(&bytes, child.digest.as_str())? {
         Document::Manifest(manifest) => {
             if let Some(platform) = child.platform.as_ref().filter(|p| !p.is_unknown()) {
-                out.info(&format!("  {platform}"));
+                out.info(&platform.to_string());
             }
             Ok((child, bytes, manifest))
         }
@@ -396,7 +399,7 @@ async fn add_signature(
     .await;
     match result {
         Ok(true) => {
-            out.info("  signature stored");
+            out.info("signature stored");
             true
         }
         Ok(false) => false,

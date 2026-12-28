@@ -27,7 +27,7 @@ struct Cli {
     #[arg(long, global = true, env = "ENCLAVE_STORE", default_value = "./store")]
     store: PathBuf,
 
-    /// How many blobs to download at once
+    /// How many blobs to download, and how many items of a sync to add, at once
     #[arg(
         long,
         global = true,
