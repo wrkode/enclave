@@ -7,7 +7,8 @@ use std::path::Path;
 
 use crate::digest::Digest;
 use crate::error::{Error, Result};
-use crate::store::{check_layout_bytes, entries_of, parse_index, Entry, Store};
+use crate::store::{check_layout_bytes, entries_of, parse_index, Entry, Kind, Store};
+use crate::verify::Policy;
 
 const LAYOUT_FILE: &str = "oci-layout";
 const INDEX_FILE: &str = "index.json";
@@ -177,13 +178,33 @@ fn read_capped(reader: impl Read, limit: u64, what: &str) -> Result<Vec<u8>> {
 }
 
 pub fn load(store: &Store, archive: &Path) -> Result<LoadReport> {
+    load_with_policy(store, archive, None)
+}
+
+/// Like [`load`], and with a policy, the archive is refused unless every image in it
+/// satisfies the policy.
+pub fn load_with_policy(
+    store: &Store,
+    archive: &Path,
+    policy: Option<&Policy>,
+) -> Result<LoadReport> {
     let file = File::open(archive).map_err(|e| Error::path(archive, e))?;
-    load_from(store, BufReader::new(file))
+    load_from_with_policy(store, BufReader::new(file), policy)
 }
 
 /// Merges an archive into `store`. Blobs are verified as they are written, and the index is
 /// only updated once every incoming entry is complete.
 pub fn load_from(store: &Store, reader: impl Read) -> Result<LoadReport> {
+    load_from_with_policy(store, reader, None)
+}
+
+// The blobs of a refused archive stay in the store, unreferenced, until garbage is next
+// collected; the index never names anything that did not satisfy the policy.
+fn load_from_with_policy(
+    store: &Store,
+    reader: impl Read,
+    policy: Option<&Policy>,
+) -> Result<LoadReport> {
     let decoder = zstd::stream::read::Decoder::new(reader).map_err(archive_error)?;
     let mut tar = tar::Archive::new(decoder);
     let mut report = LoadReport::default();
@@ -229,6 +250,27 @@ pub fn load_from(store: &Store, reader: impl Read) -> Result<LoadReport> {
     for entry in &incoming {
         if let Some(problem) = store.closure(entry).problems.first() {
             return Err(Error::Archive(format!("it is incomplete: {problem}")));
+        }
+    }
+    if let Some(policy) = policy {
+        let mut known = store.entries()?;
+        known.extend(incoming.iter().cloned());
+        let refused: Vec<String> = incoming
+            .iter()
+            .filter(|e| e.kind == Kind::Image)
+            .filter_map(|e| {
+                policy
+                    .check(store, &e.name, &e.descriptor.digest, &known)
+                    .err()
+                    .map(|error| error.to_string())
+            })
+            .collect();
+        if !refused.is_empty() {
+            return Err(Error::Other(format!(
+                "the archive was not loaded, because {} image(s) do not satisfy the policy: {}",
+                refused.len(),
+                refused.join("; ")
+            )));
         }
     }
     report.entries = incoming.len();

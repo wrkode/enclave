@@ -1,13 +1,16 @@
 //! Adding container images: resolving a reference, fetching what it needs, recording it in the store.
 
+use std::sync::Arc;
+
 use crate::digest::Digest;
 use crate::error::{Error, Result};
 use crate::oci::{Descriptor, Document, Manifest, Platform, ANN_PLATFORMS, ANN_SUBJECT};
 use crate::reference::Reference;
-use crate::referrers::add_referrers;
+use crate::referrers::fetch_referrers;
 use crate::registry_client::{FetchedManifest, RegistryClient, Remote};
 use crate::report::{Labelled, Reporter};
-use crate::store::{Entry, Kind, Store};
+use crate::store::{make_entry, Entry, Kind, Store};
+use crate::verify::Policy;
 
 #[derive(Clone, Debug)]
 pub struct ImageOptions {
@@ -17,6 +20,8 @@ pub struct ImageOptions {
     pub plain_http: bool,
     /// Leave an image alone when the store already holds it completely.
     pub skip_if_present: bool,
+    /// When set, an image is recorded only if its signatures satisfy this policy.
+    pub policy: Option<Arc<Policy>>,
 }
 
 impl Default for ImageOptions {
@@ -26,6 +31,7 @@ impl Default for ImageOptions {
             signatures: true,
             plain_http: false,
             skip_if_present: false,
+            policy: None,
         }
     }
 }
@@ -44,6 +50,8 @@ pub struct ImageOutcome {
     /// True when the store already held the image completely, so none of it was fetched
     /// again. Signatures and referrers published since may still have been added.
     pub already_present: bool,
+    /// How the image satisfied the verification policy, when there is one.
+    pub verified: Option<String>,
 }
 
 #[derive(Default)]
@@ -87,6 +95,12 @@ pub async fn add_image(
     let labelled = Labelled::new(&name, out);
     let out = &labelled;
     let remote = Remote::new(reference, options.plain_http);
+    if options.policy.is_some() && !options.signatures {
+        return Err(Error::Other(
+            "a verification policy needs the image's signatures, so they cannot be skipped"
+                .to_string(),
+        ));
+    }
     if options.skip_if_present && is_present(store, reference, &options.platforms)? {
         let entry = store
             .find(&name)?
@@ -99,9 +113,17 @@ pub async fn add_image(
             signature: false,
             referrers: 0,
             already_present: true,
+            verified: None,
         };
         if options.signatures {
             refresh_signatures(store, client, &remote, &entry, &mut outcome, out).await?;
+        }
+        // An image stored before the policy applied is held to it too; it stays stored, and
+        // the failure is reported.
+        if let Some(policy) = &options.policy {
+            let verified = policy.check(store, &name, &outcome.digest, &store.entries()?)?;
+            out.info(&format!("verified: {}", verified.0));
+            outcome.verified = Some(verified.0);
         }
         return Ok(outcome);
     }
@@ -133,27 +155,42 @@ pub async fn add_image(
                 .insert(ANN_PLATFORMS.to_string(), kept);
         }
     }
-    store.put_entry(&name, Kind::Image, descriptor)?;
+    let image = make_entry(&name, Kind::Image, descriptor)?;
 
+    // Signatures and referrers are fetched before anything is recorded, so that the image,
+    // and what is about it, go into the index together, and only if the policy is satisfied.
+    let mut about = Vec::new();
     let mut signature = false;
     let mut referrers = 0;
     if options.signatures {
-        if add_signature(store, client, &remote, &top.digest, &mut counters, out)
-            .await
-            .is_some()
+        if let Some(entry) =
+            add_signature(store, client, &remote, &top.digest, &mut counters, out).await
         {
             signature = true;
+            about.push(entry);
             out.info("signature stored");
         }
         let subjects = subjects(&top, &options.platforms)?;
-        let fetched = add_referrers(store, client, &remote, &subjects, out).await;
+        let fetched = fetch_referrers(store, client, &remote, &subjects, out).await;
         counters.fetched += fetched.blobs_fetched;
         counters.reused += fetched.blobs_reused;
-        referrers = fetched.referrers;
+        referrers = fetched.entries.len();
+        about.extend(fetched.entries);
         if referrers > 0 {
             out.info(&format!("{referrers} referrer(s) stored"));
         }
     }
+    let mut verified = None;
+    if let Some(policy) = &options.policy {
+        let mut known = store.entries()?;
+        known.extend(about.iter().cloned());
+        let passed = policy.check(store, &name, &top.digest, &known)?;
+        out.info(&format!("verified: {}", passed.0));
+        verified = Some(passed.0);
+    }
+    let mut entries = vec![image];
+    entries.extend(about);
+    store.put_entries(entries)?;
     // A tag that moved leaves the signatures and referrers of its old digest without a subject.
     store.prune_orphans()?;
 
@@ -165,6 +202,7 @@ pub async fn add_image(
         signature,
         referrers,
         already_present: false,
+        verified,
     })
 }
 
@@ -195,23 +233,28 @@ async fn refresh_signatures(
             return Ok(());
         }
     };
+    let mut entries = Vec::new();
     if let Some(fetched) = found {
         let before = store
             .find(&signature_name(remote, top))?
             .map(|e| e.descriptor.digest);
         match store_signature(store, client, remote, top, &fetched, &mut counters, out).await {
-            Ok(digest) if before.as_ref() != Some(&digest) => {
-                outcome.signature = true;
-                out.info("new signature stored");
+            Ok(entry) => {
+                if before.as_ref() != Some(&entry.descriptor.digest) {
+                    outcome.signature = true;
+                    out.info("new signature stored");
+                }
+                entries.push(entry);
             }
-            Ok(_) => {}
             Err(e) => out.warn(&format!("could not store the signature of {top}: {e}")),
         }
     }
 
-    let fetched = add_referrers(store, client, remote, &subjects, out).await;
+    let fetched = fetch_referrers(store, client, remote, &subjects, out).await;
     counters.fetched += fetched.blobs_fetched;
     counters.reused += fetched.blobs_reused;
+    entries.extend(fetched.entries);
+    store.put_entries(entries)?;
     outcome.referrers = fetched.added;
     if fetched.added > 0 {
         out.info(&format!("{} new referrer(s) stored", fetched.added));
@@ -448,8 +491,9 @@ fn check_single_platform(store: &Store, manifest: &Manifest, platforms: &[Platfo
     }
 }
 
-// Stores the signature published under the signature tag and returns its digest. A missing
-// or unreadable signature never fails the image; it is reported and skipped.
+// Stores the blobs of the signature published under the signature tag and returns its entry,
+// for the caller to record. A missing or unreadable signature never fails the image; it is
+// reported and skipped.
 async fn add_signature(
     store: &Store,
     client: &RegistryClient,
@@ -457,7 +501,7 @@ async fn add_signature(
     subject: &Digest,
     counters: &mut Counters,
     out: &dyn Reporter,
-) -> Option<Digest> {
+) -> Option<Entry> {
     let tag = signature_tag(subject);
     let result = match client.manifest(remote, &tag).await {
         Ok(None) => return None,
@@ -479,7 +523,7 @@ async fn store_signature(
     fetched: &FetchedManifest,
     counters: &mut Counters,
     out: &dyn Reporter,
-) -> Result<Digest> {
+) -> Result<Entry> {
     let tag = signature_tag(subject);
     let Document::Manifest(manifest) = Document::parse(&fetched.bytes, &tag)? else {
         return Err(Error::Unsupported(
@@ -494,12 +538,11 @@ async fn store_signature(
     descriptor
         .annotations
         .insert(ANN_SUBJECT.to_string(), subject.to_string());
-    store.put_entry(
+    make_entry(
         &signature_name(remote, subject),
         Kind::Signature,
         descriptor,
-    )?;
-    Ok(fetched.digest.clone())
+    )
 }
 
 fn signature_name(remote: &Remote, subject: &Digest) -> String {

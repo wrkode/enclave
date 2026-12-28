@@ -194,7 +194,45 @@ added again and now names another digest. With a platform filter, the referrers 
 and of the kept platforms are stored, and those of the platforms left out are not. `list`
 counts referrers on the image's row and gives each its own entry in `-o json`.
 
-enclave does not verify signatures. It carries them so that the disconnected side can.
+By default enclave does not verify signatures; it carries them so that the disconnected side
+can. With a verification policy it also checks them, as described next.
+
+### Verification
+
+A policy is a list of rules matched against an image's registry and repository; the first
+that matches decides, and an image no rule matches is refused unless the policy allows it. A
+rule lists public keys, identities (an OIDC issuer and a certificate subject), or both, and
+optionally attestation predicate types it accepts besides signatures.
+
+The candidates are the image's signature and referrer entries whose subject is the image's
+own digest (signatures of single platforms do not count). Two formats are read: the older
+cosign one, where each layer of the `.sig` manifest is a payload naming the image digest
+with the signature, and for keyless signing the certificate and Rekor entry, in annotations;
+and Sigstore bundles, holding a DSSE envelope with an in-toto statement whose subject is the
+image digest, or a signature over the image manifest itself. A key signature passes when one
+of the rule's keys verifies it (ECDSA P-256 or P-384, Ed25519, or RSA).
+
+A keyless signature passes when all of these hold:
+
+- the Rekor entry's signed entry timestamp verifies with a log key of the trusted root that
+  was valid at the recorded time, which makes that time trustworthy; an inclusion proof,
+  when present, leads to the root hash of a checkpoint signed by the same log;
+- the entry's body is about this signature: the same digest, signature and certificate;
+- the certificate chains to a Fulcio authority of the trusted root that was valid at the
+  recorded time, with the code-signing purpose, checked as of that time by rustls-webpki;
+- one of its certificate transparency timestamps verifies with a CT log of the trusted root;
+- the certificate's key verifies the signature;
+- its issuer extension equals a rule identity's issuer and one of its email or URI subject
+  names matches that identity's subject.
+
+When an image is added, its signatures and referrers are fetched first, their blobs stored,
+and the check made; only then are the image and its signature entries written to the index,
+in one update. A refused image therefore leaves no entry behind. `load` checks every image of
+the incoming index the same way before merging it.
+
+The DER needed for keys and certificate fields is read by a small strict reader in
+`verify::der`; chain validation and signature algorithms come from rustls-webpki and ring,
+which the TLS stack already brings in.
 
 ### Charts
 
@@ -350,8 +388,11 @@ index over the stored charts, so the server can be used with `helm pull --repo`.
   are read again every minute and a failed read keeps the certificate already served, because
   a certificate manager renews by replacing the files under a running server.
 
-What it does not do: authenticate clients of the servers, verify signatures, or protect
-against someone with write access to the store directory.
+- **Signature verification.** Optional, with a policy; see Verification above. It refuses
+  rather than warns, and a refused image is never recorded.
+
+What it does not do: authenticate clients of the servers, verify signatures unless given a
+policy, or protect against someone with write access to the store directory.
 
 ## Architectures
 
@@ -381,5 +422,6 @@ all come from that stage.
 | `archive` | `save` and `load` |
 | `serve` | The registry and file servers |
 | `referrers` | Finding, storing and listing what refers to an image |
+| `verify` | Verification policies: key and keyless signature checks |
 | `extract`, `unpack`, `copy` | Writing files and charts back out; unpacking an image; pushing to another registry |
 | `main` | The command line |

@@ -174,6 +174,7 @@ async fn a_platform_filtered_image_is_reported_and_the_rest_are_pushed() {
         signatures: false,
         plain_http: true,
         skip_if_present: false,
+        policy: None,
     };
     add_image(&filtered, &client(), &reference, &options, &Silent)
         .await

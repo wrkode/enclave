@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -16,7 +17,8 @@ use enclave::oci::Platform;
 use enclave::reference::Reference;
 use enclave::registry_client::{RegistryClient, DEFAULT_PARALLEL_DOWNLOADS};
 use enclave::report::{Reporter, Stderr};
-use enclave::store::{ReadLock, Store, WriteLock};
+use enclave::store::{Kind, ReadLock, Store, WriteLock};
+use enclave::verify::Policy;
 use enclave::{archive, extract, serve, unpack, Error, Result};
 
 /// Package images, charts and files for sites without a network, and serve them there.
@@ -36,6 +38,11 @@ struct Cli {
         value_parser = clap::value_parser!(u64).range(1..=64)
     )]
     jobs: u64,
+
+    /// Verification policy that images must satisfy to be added, synced or loaded, and that
+    /// `verify` checks the stored images against
+    #[arg(long, global = true, env = "ENCLAVE_POLICY", value_name = "FILE")]
+    policy: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -64,7 +71,7 @@ enum Command {
     },
     /// Remove an item and delete the blobs nothing else uses
     Remove { name: String },
-    /// Re-hash every blob and check every reference
+    /// Re-hash every blob and check every reference; with --policy, check signatures too
     Verify,
     /// Write the whole store to one archive
     Save {
@@ -151,7 +158,7 @@ struct ImageArgs {
 }
 
 impl ImageArgs {
-    fn options(&self) -> Result<ImageOptions> {
+    fn options(&self, policy: Option<Arc<Policy>>) -> Result<ImageOptions> {
         Ok(ImageOptions {
             platforms: self
                 .platforms
@@ -161,6 +168,7 @@ impl ImageArgs {
             signatures: !self.no_signatures,
             plain_http: self.plain_http,
             skip_if_present: false,
+            policy,
         })
     }
 }
@@ -297,22 +305,33 @@ fn failures(failed: &[(String, String)]) -> Result<()> {
     })
 }
 
+// Read only by the commands that use it, so a missing file does not stop the others.
+fn policy(path: &Option<PathBuf>) -> Result<Option<Arc<Policy>>> {
+    path.as_deref()
+        .map(|path| Policy::load(path).map(Arc::new))
+        .transpose()
+}
+
 async fn run(cli: Cli) -> Result<()> {
     let out = Stderr;
     let root = cli.store;
     let jobs = cli.jobs;
+    let policy_file = cli.policy;
     match cli.command {
         Command::Add(AddCommand::Image { reference, fetch }) => {
             let (store, _lock) = open_for_writing(&root).await?;
             let reference = Reference::parse(&reference)?;
-            let outcome =
-                add_image(&store, &client(jobs)?, &reference, &fetch.options()?, &out).await?;
+            let options = fetch.options(policy(&policy_file)?)?;
+            let outcome = add_image(&store, &client(jobs)?, &reference, &options, &out).await?;
             let mut extras = String::new();
             if outcome.signature {
                 extras.push_str(", signature stored");
             }
             if outcome.referrers > 0 {
                 extras.push_str(&format!(", {} referrer(s) stored", outcome.referrers));
+            }
+            if outcome.verified.is_some() {
+                extras.push_str(", verified");
             }
             println!(
                 "added {} {} ({} blob(s) fetched, {} already stored{extras})",
@@ -335,7 +354,7 @@ async fn run(cli: Cli) -> Result<()> {
             options.helm = helm.helm;
             options.image = ImageOptions {
                 skip_if_present: true,
-                ..fetch.options()?
+                ..fetch.options(policy(&policy_file)?)?
             };
             let outcome = add_chart(&store, &client(jobs)?, &name, &options, &out).await?;
             println!("added {} {}", outcome.name, outcome.digest);
@@ -371,6 +390,7 @@ async fn run(cli: Cli) -> Result<()> {
                 &manifest,
                 base_dir,
                 &helm.helm,
+                policy(&policy_file)?,
                 &out,
             )
             .await?;
@@ -424,9 +444,25 @@ async fn run(cli: Cli) -> Result<()> {
             println!("{} blob(s) deleted, {} freed", gc.removed, human(gc.freed));
         }
         Command::Verify => {
+            let policy = policy(&policy_file)?;
             let store = Store::open_existing(&root)?;
             let _lock = lock_for_reading(&store).await?;
-            let report = blocking(move || store.verify()).await?;
+            let mut report = blocking(move || {
+                let mut report = store.verify()?;
+                if let Some(policy) = policy {
+                    let entries = store.entries()?;
+                    for image in entries.iter().filter(|e| e.kind == Kind::Image) {
+                        match policy.check(&store, &image.name, &image.descriptor.digest, &entries)
+                        {
+                            Ok(verified) => println!("verified {}: {}", image.name, verified.0),
+                            Err(e) => report.problems.push(e.to_string()),
+                        }
+                    }
+                }
+                Ok(report)
+            })
+            .await?;
+            report.problems.sort();
             for problem in &report.problems {
                 println!("problem: {problem}");
             }
@@ -457,7 +493,10 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Load { archive } => {
             let (store, _lock) = open_for_writing(&root).await?;
-            let report = blocking(move || archive::load(&store, &archive)).await?;
+            let policy = policy(&policy_file)?;
+            let report =
+                blocking(move || archive::load_with_policy(&store, &archive, policy.as_deref()))
+                    .await?;
             println!(
                 "loaded {} item(s): {} blob(s) added, {} already stored",
                 report.entries, report.blobs_added, report.blobs_present

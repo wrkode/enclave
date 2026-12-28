@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, StreamExt};
@@ -17,6 +18,7 @@ use crate::reference::Reference;
 use crate::registry_client::RegistryClient;
 use crate::report::Reporter;
 use crate::store::Store;
+use crate::verify::Policy;
 
 pub const API_VERSION: &str = "enclave.wrkode.dev/v1alpha1";
 pub const KIND: &str = "ContentManifest";
@@ -176,13 +178,15 @@ impl SyncReport {
 
 /// Brings the store up to what the manifest lists. Items already stored are not fetched again,
 /// and one failing item does not stop the others. Up to as many items as the client downloads
-/// blobs at once are added together; the report lists them in the manifest's order.
+/// blobs at once are added together; the report lists them in the manifest's order. With a
+/// policy, an image whose signatures do not satisfy it is reported as failed.
 pub async fn sync(
     store: &Store,
     client: &RegistryClient,
     manifest: &ContentManifest,
     base_dir: &Path,
     helm: &Path,
+    policy: Option<Arc<Policy>>,
     out: &dyn Reporter,
 ) -> Result<SyncReport> {
     // What each name held before the sync, for telling a re-read local file that did not change.
@@ -201,6 +205,7 @@ pub async fn sync(
             signatures: image.signatures,
             plain_http: image.plain_http,
             skip_if_present: true,
+            policy: policy.clone(),
         };
         let reference = Reference::parse(&image.reference)?;
         items.push(Box::pin(async move {
@@ -222,6 +227,7 @@ pub async fn sync(
         options.helm = helm.to_path_buf();
         options.image.platforms = parse_platforms(&chart.platforms)?;
         options.image.plain_http = chart.plain_http;
+        options.image.policy = policy.clone();
         items.push(Box::pin(async move {
             let mut report = SyncReport::default();
             match add_chart(store, client, &chart.name, &options, out).await {

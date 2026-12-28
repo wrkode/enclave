@@ -344,6 +344,7 @@ async fn sync_with(store: &Store, manifest: &ContentManifest, out: &Recorder) {
         manifest,
         Path::new("."),
         Path::new("helm"),
+        None,
         out,
     )
     .await
@@ -374,6 +375,7 @@ async fn sync_picks_up_signatures_and_referrers_published_after_the_image_was_ad
         &manifest,
         Path::new("."),
         Path::new("helm"),
+        None,
         &recorder,
     )
     .await

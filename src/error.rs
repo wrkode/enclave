@@ -102,6 +102,9 @@ pub enum Error {
     #[error("invalid manifest {what}: {reason}")]
     InvalidManifest { what: String, reason: String },
 
+    #[error("{name} does not verify: {reason}")]
+    NotVerified { name: String, reason: String },
+
     #[error("{count} item(s) failed: {summary}")]
     Partial { count: usize, summary: String },
 

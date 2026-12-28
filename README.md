@@ -209,6 +209,9 @@ four blobs are downloaded at once, and `sync` adds up to four items at once; `--
 | `enclave extract <name> -o <dir> [--platform os/arch[/variant]]` | Writes a stored file or chart back to disk, or unpacks an image's filesystem into an empty directory. |
 | `enclave copy --to <host[:port][/prefix]> [--plain-http]` | Pushes everything to another registry, referrers after the images they are about. |
 
+`add`, `sync`, `load` and `verify` also take `--policy <file>` (or `ENCLAVE_POLICY`); see
+[Verifying signatures](#verifying-signatures).
+
 `remove` and `extract` accept an item's full name as `list` prints it, an image the way you
 would pull it (`busybox:1.36`, `library/busybox:1.36`), or a chart name when only one version
 is stored.
@@ -337,6 +340,58 @@ cosign verify --key cosign.pub <host>:5000/org/app@sha256:...
 (with `--allow-http-registry` while the mirror speaks plain HTTP, and whatever transparency
 log options the signature was made with).
 
+## Verifying signatures
+
+By default enclave carries signatures without judging them. A site that wants it to refuse
+what is not signed gives it a verification policy, with `--policy <file>` or `ENCLAVE_POLICY`:
+
+```yaml
+apiVersion: enclave.wrkode.dev/v1alpha1
+kind: VerificationPolicy
+spec:
+  images:
+    - match: "ghcr.io/example/*"        # the image's registry and repository; * is any text
+      keys: [keys/release.pub]          # signed with `cosign sign --key`
+    - match: "registry.k8s.io/*"
+      identities:                       # signed keyless, through Sigstore
+        - issuer: https://accounts.google.com
+          subject: krel-trust@k8s-releng-prod.iam.gserviceaccount.com
+    - match: "ghcr.io/wrkode/enclave"
+      identities:
+        - issuer: https://token.actions.githubusercontent.com
+          subject: "https://github.com/wrkode/enclave/.github/workflows/image.yml@refs/tags/v*"
+      attestations: ["https://slsa.dev/provenance/v1"]   # also accept these attestations
+  unmatched: refuse                     # images no rule matches; or allow. Default: refuse
+  # trustedRoot: sigstore/trusted_root.json   # default: Sigstore's public root, built in
+```
+
+The first rule whose `match` fits the image decides, and one signature that satisfies it is
+enough. Key files and the trusted root are read relative to the policy.
+
+- `add image`, the images `add chart --add-images` finds, and `sync` check each image before
+  it is recorded. One that fails is not added, and `sync` reports it as failed. An image
+  already stored is checked too, against the signatures stored with it, so a second `sync`
+  works without network; if it fails, it is reported and stays stored.
+- `load` refuses the whole archive if any image in it fails, and records nothing.
+- `verify --policy <file>` checks every stored image, in addition to the blobs.
+
+A signature counts when it is one of these:
+
+- A cosign signature under the `.sig` tag, made with a key or keyless.
+- A Sigstore bundle stored as a referrer, which is what cosign 3 writes, made with a key or
+  keyless. A bundle holding an attestation counts only when the rule lists its predicate
+  type under `attestations`.
+
+For a keyless signature, enclave checks the certificate's chain to a Fulcio authority of the
+trusted root at the time the transparency log recorded the signature, its certificate
+transparency timestamp, the log's signed entry timestamp and, when the bundle has one, its
+inclusion proof and checkpoint, and that the log entry is about this very signature. The
+issuer must match exactly; the subject may use `*`.
+
+The built-in trusted root is Sigstore's public one as of this release. For a private Sigstore
+deployment, or a newer root, point `trustedRoot` at a `trusted_root.json` obtained through a
+TUF client such as `cosign initialize`, which writes it under `~/.sigstore/root/`.
+
 ## Credentials and certificates
 
 Credentials come from the Docker client configuration, `~/.docker/config.json` (or
@@ -376,8 +431,13 @@ repository signed by a private authority, add that authority to the system store
   chart whose repository index gives its digest, continues from where it stopped, in the same
   run or the next; a file added from a URL starts again from zero, because its digest is not
   known in advance.
-- Signatures and other referrers are stored and served, not verified: enclave does not check
-  a signature against a key or a policy, it carries it so the site can.
+- Without a policy, signatures and other referrers are stored and served, not verified. With
+  one, signatures logged by a transparency log that relies on a timestamp authority instead
+  of a signed entry timestamp (Rekor v2) are not accepted yet, and certificates are not
+  checked for revocation. A signature made with a key is checked against the key alone; a
+  transparency log entry next to it is neither required nor checked. Charts are not verified.
+- An image refused by a policy leaves its downloaded blobs in the store, unreferenced, until
+  `remove` or `sync --prune` next collects garbage.
 - Referrers are looked up one level deep, for the image and its kept platform manifests, when
   an image is added and each time `sync` finds it already stored. The images a chart deploys
   are looked at again only by `add chart`, not by a `sync` that finds the chart already
