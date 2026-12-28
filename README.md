@@ -359,6 +359,8 @@ repository signed by a private authority, add that authority to the system store
 - `sync` removes items only when asked with `--prune`, and then only if every listed item
   synced.
 
+Some of these are planned to change; see [ROADMAP.md](ROADMAP.md).
+
 ## Development
 
 ```sh
@@ -376,6 +378,8 @@ One test runs a real `helm template` and skips itself when helm is not installed
 Issues and pull requests are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build,
 test and send a change. Please report vulnerabilities privately, as described in
 [SECURITY.md](SECURITY.md), and not in a public issue.
+
+[ROADMAP.md](ROADMAP.md) lists what is planned next and what is not planned.
 
 ## Licence
 
