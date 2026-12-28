@@ -6,6 +6,12 @@ when it does.
 
 ## [Unreleased]
 
+### Changed
+
+- A manifest, `Chart.yaml` or index that holds more than one YAML document is rejected with a
+  plain message saying where the second document is, instead of one naming parser functions.
+- Updated dependencies, among them zstd 0.14, base64 0.23 and sha2 0.11.
+
 ## [0.3.0] - 2026-12-28
 
 ### Added

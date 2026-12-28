@@ -24,8 +24,7 @@ impl std::error::Error for YamlError {}
 
 /// Parses one YAML document.
 pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, YamlError> {
-    serde_saphyr::from_slice_with_options(bytes, options(bytes.len()))
-        .map_err(|e| YamlError(e.to_string()))
+    serde_saphyr::from_slice_with_options(bytes, options(bytes.len())).map_err(describe)
 }
 
 /// Parses one YAML document.
@@ -36,6 +35,26 @@ pub fn from_str<T: DeserializeOwned>(text: &str) -> Result<T, YamlError> {
 /// Writes a value as one YAML document.
 pub fn to_string<T: Serialize>(value: &T) -> Result<String, YamlError> {
     serde_saphyr::to_string(value).map_err(|e| YamlError(e.to_string()))
+}
+
+/// The parser's message, except for a second document, whose message names library functions
+/// that mean nothing to someone writing the file.
+fn describe(error: serde_saphyr::Error) -> YamlError {
+    match &error {
+        serde_saphyr::Error::MultipleDocuments { .. } => {
+            let mut message =
+                String::from("more than one YAML document; the file must hold exactly one");
+            if let Some(location) = error.location() {
+                message.push_str(&format!(
+                    " (the second is at line {}, column {})",
+                    location.line(),
+                    location.column()
+                ));
+            }
+            YamlError(message)
+        }
+        _ => YamlError(error.to_string()),
+    }
 }
 
 fn options(len: usize) -> Options {
@@ -102,7 +121,11 @@ mod tests {
 
     #[test]
     fn one_document_only() {
-        assert!(from_str::<Value>("a: 1\n---\na: 2\n").is_err());
+        let err = from_str::<Value>("a: 1\n---\na: 2\n").unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("more than one YAML document"), "{message}");
+        assert!(message.contains("line 3, column 1"), "{message}");
+        assert!(!message.contains("from_str"), "{message}");
         assert!(from_str::<Value>("a: 1\n---\n").is_err());
         assert_eq!(value("---\na: 1\n...\n"), json!({"a": 1}));
         assert_eq!(value(""), Value::Null);
