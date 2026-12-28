@@ -6,6 +6,12 @@ when it does.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-28
+
+### Added
+
+- A roadmap, `ROADMAP.md`, of what is planned next and what is not planned.
+
 ### Changed
 
 - Commands that change the store (`add`, `sync`, `remove` and `load`) take a lock on it, held
@@ -76,7 +82,8 @@ The first published release.
 - Static Linux binaries for amd64 and arm64 with a `SHA256SUMS` file, and a multi-architecture
   image, `ghcr.io/wrkode/enclave`.
 
-[Unreleased]: https://github.com/wrkode/enclave/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/wrkode/enclave/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/wrkode/enclave/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/wrkode/enclave/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/wrkode/enclave/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/wrkode/enclave/releases/tag/v0.2.0
