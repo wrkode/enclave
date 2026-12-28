@@ -6,6 +6,13 @@ when it does.
 
 ## [Unreleased]
 
+### Added
+
+- `extract` unpacks an image into an empty directory: one platform's layers applied in order,
+  with whiteouts, links and modes as a container runtime applies them. `--platform` chooses
+  among the platforms stored. Owners are applied when running as root, and nothing is written
+  outside the directory.
+
 ## [0.6.0] - 2026-12-28
 
 ### Added

@@ -17,7 +17,7 @@ use enclave::reference::Reference;
 use enclave::registry_client::{RegistryClient, DEFAULT_PARALLEL_DOWNLOADS};
 use enclave::report::{Reporter, Stderr};
 use enclave::store::{ReadLock, Store, WriteLock};
-use enclave::{archive, extract, serve, Error, Result};
+use enclave::{archive, extract, serve, unpack, Error, Result};
 
 /// Package images, charts and files for sites without a network, and serve them there.
 #[derive(Parser)]
@@ -77,12 +77,15 @@ enum Command {
     /// Serve the store over HTTP or HTTPS, read-only
     #[command(subcommand)]
     Serve(ServeCommand),
-    /// Write a stored file or chart to a directory
+    /// Write a stored file or chart to a directory, or unpack an image's filesystem into one
     Extract {
         name: String,
-        /// Directory to write into
+        /// Directory to write into; for an image, an empty or new directory
         #[arg(short, long)]
         output: PathBuf,
+        /// For an image stored for several platforms, the one to unpack (os/arch[/variant])
+        #[arg(long, value_name = "OS/ARCH")]
+        platform: Option<String>,
     },
     /// Push everything in the store to another registry
     Copy {
@@ -507,11 +510,43 @@ async fn run(cli: Cli) -> Result<()> {
                 None => serve::run(listener, router, serve::shutdown_signal()).await?,
             }
         }
-        Command::Extract { name, output } => {
+        Command::Extract {
+            name,
+            output,
+            platform,
+        } => {
+            let platform = platform.as_deref().map(Platform::parse).transpose()?;
             let store = Store::open_existing(&root)?;
             let _lock = lock_for_reading(&store).await?;
-            let written = blocking(move || extract::extract(&store, &name, &output)).await?;
-            println!("wrote {}", written.display());
+            let entry = store.resolve(&name)?;
+            if entry.kind == enclave::store::Kind::Image {
+                let shown = output.display().to_string();
+                let item = entry.name.clone();
+                let unpacked =
+                    blocking(move || unpack::unpack(&store, &entry, platform.as_ref(), &output))
+                        .await?;
+                for path in &unpacked.skipped {
+                    out.warn(&format!(
+                        "{path} is a device file or named pipe and was not created"
+                    ));
+                }
+                let platform = unpacked
+                    .platform
+                    .map(|p| format!(" for {p}"))
+                    .unwrap_or_default();
+                println!(
+                    "unpacked {}{platform} into {shown} ({} layer(s))",
+                    item, unpacked.layers
+                );
+            } else {
+                if platform.is_some() {
+                    return Err(Error::Other(
+                        "--platform applies only to images".to_string(),
+                    ));
+                }
+                let written = blocking(move || extract::extract(&store, &name, &output)).await?;
+                println!("wrote {}", written.display());
+            }
         }
         Command::Copy { to, plain_http } => {
             let store = Store::open_existing(&root)?;

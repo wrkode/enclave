@@ -18,6 +18,7 @@ pub mod registry_client;
 pub mod report;
 pub mod serve;
 pub mod store;
+pub mod unpack;
 pub mod yaml;
 
 pub use error::{Error, Result};

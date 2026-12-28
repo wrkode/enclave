@@ -208,6 +208,28 @@ classic repository is wrapped in a manifest built here, with no timestamps, so t
 archive always produces the same digest. When the repository index lists a digest for the
 archive, the download is checked against it.
 
+### Unpacking
+
+`extract` on an image writes one platform's filesystem into an empty directory. The
+platform is the only one the store holds, or the one `--platform` names; an index with several
+stored platforms and no choice is an error that lists them. The layers are applied in order.
+Each is decompressed according to its first bytes (gzip, zstd or none, as runtimes do) and
+hashed as it is read; a mismatch fails the command.
+
+Whiteouts follow the OCI layer format: `.wh.<name>` removes `<name>` from the layers below,
+and `.wh..wh..opq` empties its directory of what the layers below put there, keeping what the
+same layer adds. A new file replaces whatever was at its path, including a symbolic link,
+which is removed rather than written through.
+
+Nothing is written outside the directory. A path in a layer that contains `..` is refused, as
+is a hard link to such a path. Directories on the way to an entry are resolved one component
+at a time, following symbolic links the way the image would see them: an absolute target
+starts again from the image's root and `..` stops there. Directories keep their owner's write
+permission until the end, when the modes from the image are applied deepest first. Owners are
+applied while the process is allowed to change them, which means as root; otherwise setuid
+and setgid bits are dropped, because they would apply to the wrong owner. Device files and
+named pipes are skipped and reported. On failure, everything written is removed again.
+
 ### Files
 
 A file is an OCI artifact with `artifactType` `application/vnd.wrkode.enclave.file.v1`, the
@@ -359,5 +381,5 @@ all come from that stage.
 | `archive` | `save` and `load` |
 | `serve` | The registry and file servers |
 | `referrers` | Finding, storing and listing what refers to an image |
-| `extract`, `copy` | Writing content back out; pushing to another registry |
+| `extract`, `unpack`, `copy` | Writing files and charts back out; unpacking an image; pushing to another registry |
 | `main` | The command line |
