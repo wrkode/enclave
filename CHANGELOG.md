@@ -6,6 +6,13 @@ when it does.
 
 ## [Unreleased]
 
+### Added
+
+- An interrupted download of an image blob, or of a chart whose repository index gives its
+  digest, continues from where it stopped instead of starting again. A failed connection is
+  retried up to three more times in the same run, and the bytes already downloaded are kept
+  under `tmp/partial/` for the next run.
+
 ## [0.4.0] - 2026-12-28
 
 ### Added

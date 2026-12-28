@@ -337,7 +337,10 @@ repository signed by a private authority, add that authority to the system store
   on the same store waits for the first to finish. `verify`, `save`, `extract` and `copy` wait
   for such a command too, and it waits for them. The servers and `list` never wait. The waits
   rely on file locking, which network file systems may not provide.
-- Downloads are sequential and an interrupted blob download starts again from zero.
+- Downloads are sequential. An interrupted download of an image blob, or of a chart whose
+  repository index gives its digest, continues from where it stopped, in the same run or the
+  next; a file added from a URL starts again from zero, because its digest is not known in
+  advance.
 - Signatures and other referrers are stored and served, not verified: enclave does not check
   a signature against a key or a policy, it carries it so the site can.
 - Referrers are looked up when an image is added, one level deep, for the image and its kept

@@ -6,8 +6,7 @@ something, or to say that an item matters to you, open an issue.
 
 ## Next
 
-- **Faster, resumable downloads.** Fetch several blobs at once, and resume an interrupted blob
-  download instead of starting it again from zero.
+- **Parallel downloads.** Fetch several blobs at once.
 - **Credential helpers.** Read credentials through `credsStore` and `credHelpers`, and support
   identity tokens, alongside the `auths` section read today.
 - **Referrers on sync.** Let `sync` look up referrers for an image it already has, so that a
