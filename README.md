@@ -334,8 +334,9 @@ repository signed by a private authority, add that authority to the system store
 - The servers do no authentication: anyone who can reach them can read everything in the
   store.
 - Commands that change the store run one at a time: a second `add`, `sync`, `remove` or `load`
-  on the same store waits for the first to finish. The wait relies on file locking, which
-  network file systems may not provide.
+  on the same store waits for the first to finish. `verify`, `save`, `extract` and `copy` wait
+  for such a command too, and it waits for them. The servers and `list` never wait. The waits
+  rely on file locking, which network file systems may not provide.
 - Downloads are sequential and an interrupted blob download starts again from zero.
 - Signatures and other referrers are stored and served, not verified: enclave does not check
   a signature against a key or a policy, it carries it so the site can.

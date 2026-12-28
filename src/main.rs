@@ -16,7 +16,7 @@ use enclave::oci::Platform;
 use enclave::reference::Reference;
 use enclave::registry_client::RegistryClient;
 use enclave::report::{Reporter, Stderr};
-use enclave::store::{Store, WriteLock};
+use enclave::store::{ReadLock, Store, WriteLock};
 use enclave::{archive, extract, serve, Error, Result};
 
 /// Package images, charts and files for sites without a network, and serve them there.
@@ -249,6 +249,13 @@ async fn open_for_writing(root: &Path) -> Result<(Store, WriteLock)> {
     blocking(move || Store::open_locked(&root, || waiting_for(&root))).await
 }
 
+// Takes the store's lock shared for a command that reads many blobs, so that no command
+// removes them meanwhile. Without a lock file, or where locking fails, it reads unlocked.
+async fn lock_for_reading(store: &Store) -> Result<Option<ReadLock>> {
+    let store = store.clone();
+    blocking(move || Ok(store.read_lock(|| waiting_for(store.root())))).await
+}
+
 fn waiting_for(root: &Path) {
     Stderr.info(&format!(
         "waiting for another enclave command to finish writing to {}",
@@ -389,6 +396,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Verify => {
             let store = Store::open_existing(&root)?;
+            let _lock = lock_for_reading(&store).await?;
             let report = blocking(move || store.verify()).await?;
             for problem in &report.problems {
                 println!("problem: {problem}");
@@ -407,6 +415,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Save { output } => {
             let store = Store::open_existing(&root)?;
+            let _lock = lock_for_reading(&store).await?;
             let target = output.clone();
             let report = blocking(move || archive::save(&store, &target)).await?;
             println!(
@@ -474,11 +483,13 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Extract { name, output } => {
             let store = Store::open_existing(&root)?;
+            let _lock = lock_for_reading(&store).await?;
             let written = blocking(move || extract::extract(&store, &name, &output)).await?;
             println!("wrote {}", written.display());
         }
         Command::Copy { to, plain_http } => {
             let store = Store::open_existing(&root)?;
+            let _lock = lock_for_reading(&store).await?;
             let options = CopyOptions { to, plain_http };
             let report = copy(&store, &client()?, &options, &out).await?;
             println!(

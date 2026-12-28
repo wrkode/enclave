@@ -1,9 +1,10 @@
-//! Commands that change the store take its write lock and run one after the other; readers
-//! do not wait for it.
+//! Commands that change the store take its lock exclusively and run one after the other.
+//! Commands that read many blobs take it shared: they run together, and never alongside a
+//! command that changes the store. `list` takes no lock.
 
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -30,23 +31,15 @@ fn stored_names(store: &Path) -> Vec<String> {
     names
 }
 
-#[test]
-fn a_writer_waits_for_the_lock_and_a_reader_does_not() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = dir.path().join("store");
-    let file = dir.path().join("notes.txt");
-    std::fs::write(&file, b"hello\n").unwrap();
-
-    let (_held, lock) = Store::open_locked(&store, || panic!("nothing else holds it")).unwrap();
-
-    let mut writer = enclave(&store)
-        .args(["add", "file"])
-        .arg(&file)
+// Starts a command and returns once it has said it is waiting for the lock, checking that it
+// has not finished.
+fn spawn_waiting(command: &mut Command) -> Child {
+    let mut child = command
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let stderr = writer.stderr.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
     let (lines_tx, lines_rx) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stderr).lines() {
@@ -61,16 +54,67 @@ fn a_writer_waits_for_the_lock_and_a_reader_does_not() {
         "{line}"
     );
     assert!(
-        writer.try_wait().unwrap().is_none(),
-        "the writer did not wait"
+        child.try_wait().unwrap().is_none(),
+        "the command did not wait"
     );
+    child
+}
 
+#[test]
+fn a_reading_command_waits_for_a_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let (_held, lock) = Store::open_locked(&store, || panic!("nothing else holds it")).unwrap();
+    let mut verify = spawn_waiting(enclave(&store).arg("verify"));
+    drop(lock);
+    assert!(verify.wait().unwrap().success());
+}
+
+#[test]
+fn a_writer_waits_for_readers_and_readers_share() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let file = dir.path().join("notes.txt");
+    std::fs::write(&file, b"hello\n").unwrap();
+    let added = enclave(&store)
+        .args(["add", "file"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(added.status.success(), "{added:?}");
+
+    let reader = Store::open_existing(&store)
+        .unwrap()
+        .read_lock(|| panic!("nothing else holds it"))
+        .unwrap();
+    let mut remove = spawn_waiting(enclave(&store).args(["remove", "notes.txt"]));
+    let save = enclave(&store)
+        .arg("save")
+        .arg("--output")
+        .arg(dir.path().join("store.tar.zst"))
+        .output()
+        .unwrap();
+    assert!(save.status.success(), "save waited or failed: {save:?}");
+
+    drop(reader);
+    assert!(remove.wait().unwrap().success());
+    assert!(stored_names(&store).is_empty());
+}
+
+#[test]
+fn a_writer_waits_for_the_lock_and_list_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let file = dir.path().join("notes.txt");
+    std::fs::write(&file, b"hello\n").unwrap();
+
+    let (_held, lock) = Store::open_locked(&store, || panic!("nothing else holds it")).unwrap();
+    let mut writer = spawn_waiting(enclave(&store).args(["add", "file"]).arg(&file));
     let list = enclave(&store).arg("list").output().unwrap();
     assert!(list.status.success(), "list waited or failed: {list:?}");
 
     drop(lock);
-    let status = writer.wait().unwrap();
-    assert!(status.success());
+    assert!(writer.wait().unwrap().success());
     assert_eq!(stored_names(&store), vec!["notes.txt".to_string()]);
 }
 

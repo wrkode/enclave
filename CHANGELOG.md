@@ -10,7 +10,10 @@ when it does.
 
 - Commands that change the store (`add`, `sync`, `remove` and `load`) take a lock on it, held
   in the file `enclave.lock` in the store's root. A second such command on the same store
-  waits for the first to finish instead of losing its update. Readers do not wait.
+  waits for the first to finish instead of losing its update. `verify`, `save`, `extract` and
+  `copy` take the lock shared: they run together, but wait for such a command, and it waits
+  for them, so a removal cannot delete what they are reading. The servers and `list` do not
+  wait.
 
 ## [0.3.1] - 2026-12-28
 
