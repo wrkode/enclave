@@ -36,10 +36,13 @@ pub struct ImageOutcome {
     pub digest: Digest,
     pub fetched: usize,
     pub reused: usize,
+    /// True when a signature was stored; for an image that was already present, a new one.
     pub signature: bool,
-    /// How many referrers of the image and of its kept platforms were stored.
+    /// How many referrers of the image and of its kept platforms were stored. For an image
+    /// that was already present, only those the store did not hold before.
     pub referrers: usize,
-    /// True when nothing was requested from the network.
+    /// True when the store already held the image completely, so none of it was fetched
+    /// again. Signatures and referrers published since may still have been added.
     pub already_present: bool,
 }
 
@@ -83,23 +86,26 @@ pub async fn add_image(
     let _claim = store.claim_name(&name).await;
     let labelled = Labelled::new(&name, out);
     let out = &labelled;
+    let remote = Remote::new(reference, options.plain_http);
     if options.skip_if_present && is_present(store, reference, &options.platforms)? {
-        let digest = store
+        let entry = store
             .find(&name)?
-            .map(|e| e.descriptor.digest)
             .ok_or_else(|| Error::NotFound(name.clone()))?;
-        return Ok(ImageOutcome {
-            name,
-            digest,
+        let mut outcome = ImageOutcome {
+            name: name.clone(),
+            digest: entry.descriptor.digest.clone(),
             fetched: 0,
             reused: 0,
             signature: false,
             referrers: 0,
             already_present: true,
-        });
+        };
+        if options.signatures {
+            refresh_signatures(store, client, &remote, &entry, &mut outcome, out).await?;
+        }
+        return Ok(outcome);
     }
 
-    let remote = Remote::new(reference, options.plain_http);
     let top = client
         .manifest(&remote, &reference.identifier())
         .await?
@@ -132,7 +138,13 @@ pub async fn add_image(
     let mut signature = false;
     let mut referrers = 0;
     if options.signatures {
-        signature = add_signature(store, client, &remote, &top.digest, &mut counters, out).await;
+        if add_signature(store, client, &remote, &top.digest, &mut counters, out)
+            .await
+            .is_some()
+        {
+            signature = true;
+            out.info("signature stored");
+        }
         let subjects = subjects(&top, &options.platforms)?;
         let fetched = add_referrers(store, client, &remote, &subjects, out).await;
         counters.fetched += fetched.blobs_fetched;
@@ -154,6 +166,77 @@ pub async fn add_image(
         referrers,
         already_present: false,
     })
+}
+
+// For an image the store already holds: looks for a signature and referrers published since
+// it was added. Only these small manifests and their blobs are fetched, and what is already
+// stored is not fetched again. A registry that cannot be reached is reported once and the
+// image stays as it is.
+async fn refresh_signatures(
+    store: &Store,
+    client: &RegistryClient,
+    remote: &Remote,
+    entry: &Entry,
+    outcome: &mut ImageOutcome,
+    out: &dyn Reporter,
+) -> Result<()> {
+    let top = &entry.descriptor.digest;
+    let subjects = stored_subjects(store, entry)?;
+    let mut counters = Counters::default();
+
+    // The first request tells whether the registry can be reached at all; when it cannot,
+    // the referrers are not asked about either.
+    let found = match client.manifest(remote, &signature_tag(top)).await {
+        Ok(found) => found,
+        Err(e) => {
+            out.warn(&format!(
+                "could not look for new signatures or referrers: {e}"
+            ));
+            return Ok(());
+        }
+    };
+    if let Some(fetched) = found {
+        let before = store
+            .find(&signature_name(remote, top))?
+            .map(|e| e.descriptor.digest);
+        match store_signature(store, client, remote, top, &fetched, &mut counters, out).await {
+            Ok(digest) if before.as_ref() != Some(&digest) => {
+                outcome.signature = true;
+                out.info("new signature stored");
+            }
+            Ok(_) => {}
+            Err(e) => out.warn(&format!("could not store the signature of {top}: {e}")),
+        }
+    }
+
+    let fetched = add_referrers(store, client, remote, &subjects, out).await;
+    counters.fetched += fetched.blobs_fetched;
+    counters.reused += fetched.blobs_reused;
+    outcome.referrers = fetched.added;
+    if fetched.added > 0 {
+        out.info(&format!("{} new referrer(s) stored", fetched.added));
+    }
+    outcome.fetched = counters.fetched;
+    outcome.reused = counters.reused;
+    Ok(())
+}
+
+// What referrers are looked up for on a stored image: the image as a whole and each platform
+// manifest the store holds for it.
+fn stored_subjects(store: &Store, entry: &Entry) -> Result<Vec<Digest>> {
+    let top = &entry.descriptor.digest;
+    let mut subjects = vec![top.clone()];
+    if let Document::Index(index) = store.read_document(top)? {
+        subjects.extend(
+            index
+                .manifests
+                .iter()
+                .filter(|child| child.concrete_platform().is_some())
+                .filter(|child| store.has_blob(&child.digest))
+                .map(|child| child.digest.clone()),
+        );
+    }
+    Ok(subjects)
 }
 
 // What referrers are looked up for: the image as a whole and each platform manifest this
@@ -365,7 +448,8 @@ fn check_single_platform(store: &Store, manifest: &Manifest, platforms: &[Platfo
     }
 }
 
-// A missing or unreadable signature never fails the image; it is reported and skipped.
+// Stores the signature published under the signature tag and returns its digest. A missing
+// or unreadable signature never fails the image; it is reported and skipped.
 async fn add_signature(
     store: &Store,
     client: &RegistryClient,
@@ -373,39 +457,56 @@ async fn add_signature(
     subject: &Digest,
     counters: &mut Counters,
     out: &dyn Reporter,
-) -> bool {
+) -> Option<Digest> {
     let tag = signature_tag(subject);
-    let result: Result<bool> = async {
-        let Some(fetched) = client.manifest(remote, &tag).await? else {
-            return Ok(false);
-        };
-        let Document::Manifest(manifest) = Document::parse(&fetched.bytes, &tag)? else {
-            return Err(Error::Unsupported(
-                "a signature that is an index".to_string(),
-            ));
-        };
-        let blobs: Vec<&Descriptor> = registry_blobs(&manifest, out).collect();
-        pull_blobs(store, client, remote, blobs, counters).await?;
-        store.put_bytes(&fetched.bytes, Some(&fetched.digest))?;
+    let result = match client.manifest(remote, &tag).await {
+        Ok(None) => return None,
+        Ok(Some(fetched)) => {
+            store_signature(store, client, remote, subject, &fetched, counters, out).await
+        }
+        Err(e) => Err(e),
+    };
+    result
+        .map_err(|e| out.warn(&format!("could not store the signature of {subject}: {e}")))
+        .ok()
+}
 
-        let mut descriptor = fetched.descriptor();
-        descriptor
-            .annotations
-            .insert(ANN_SUBJECT.to_string(), subject.to_string());
-        let name = format!("{}/{}:{tag}", remote.registry, remote.repository);
-        store.put_entry(&name, Kind::Signature, descriptor)?;
-        Ok(true)
-    }
-    .await;
-    match result {
-        Ok(true) => {
-            out.info("signature stored");
-            true
-        }
-        Ok(false) => false,
-        Err(e) => {
-            out.warn(&format!("could not store the signature of {subject}: {e}"));
-            false
-        }
-    }
+async fn store_signature(
+    store: &Store,
+    client: &RegistryClient,
+    remote: &Remote,
+    subject: &Digest,
+    fetched: &FetchedManifest,
+    counters: &mut Counters,
+    out: &dyn Reporter,
+) -> Result<Digest> {
+    let tag = signature_tag(subject);
+    let Document::Manifest(manifest) = Document::parse(&fetched.bytes, &tag)? else {
+        return Err(Error::Unsupported(
+            "a signature that is an index".to_string(),
+        ));
+    };
+    let blobs: Vec<&Descriptor> = registry_blobs(&manifest, out).collect();
+    pull_blobs(store, client, remote, blobs, counters).await?;
+    store.put_bytes(&fetched.bytes, Some(&fetched.digest))?;
+
+    let mut descriptor = fetched.descriptor();
+    descriptor
+        .annotations
+        .insert(ANN_SUBJECT.to_string(), subject.to_string());
+    store.put_entry(
+        &signature_name(remote, subject),
+        Kind::Signature,
+        descriptor,
+    )?;
+    Ok(fetched.digest.clone())
+}
+
+fn signature_name(remote: &Remote, subject: &Digest) -> String {
+    format!(
+        "{}/{}:{}",
+        remote.registry,
+        remote.repository,
+        signature_tag(subject)
+    )
 }

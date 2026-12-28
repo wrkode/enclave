@@ -7,10 +7,12 @@ use crate::registry_client::{RegistryClient, Remote};
 use crate::report::Reporter;
 use crate::store::{Entry, Kind, Store};
 
-/// How many blobs fetching referrers moved, and how many referrers are now stored.
+/// How many blobs fetching referrers moved, how many referrers are now stored, and how many
+/// of those the store did not hold before.
 #[derive(Debug, Default)]
 pub struct Fetched {
     pub referrers: usize,
+    pub added: usize,
     pub blobs_fetched: usize,
     pub blobs_reused: usize,
 }
@@ -143,12 +145,13 @@ async fn store_referrer(
     descriptor
         .annotations
         .insert(ANN_SUBJECT.to_string(), subject.to_string());
-    store.put_entry(
-        &entry_name(remote, &listed.digest),
-        Kind::Referrer,
-        descriptor,
-    )?;
+    let name = entry_name(remote, &listed.digest);
+    let new = store.find(&name)?.is_none();
+    store.put_entry(&name, Kind::Referrer, descriptor)?;
     fetched.referrers += 1;
+    if new {
+        fetched.added += 1;
+    }
     Ok(())
 }
 

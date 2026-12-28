@@ -224,8 +224,10 @@ not found either way; list those in the manifest.
 ## The content manifest
 
 `enclave sync -f site.yaml` brings the store up to what the file lists. It is idempotent:
-items already in the store, complete, are not fetched again, so a second run needs no network.
-One failing item is reported and does not stop the rest. Several items are added at once, and
+items already in the store, complete, are not fetched again. For an image already stored, the
+registry is only asked whether signatures or other referrers were added since, and new ones are
+stored; without network, that is a warning and the image stays as it is. One failing item is
+reported and does not stop the rest. Several items are added at once, and
 the result lists them in the file's order.
 
 ```yaml
@@ -298,7 +300,9 @@ A signature, an attestation or a bill of materials is attached to an image in a 
 either as a *referrer* — an artifact that names the image as its subject, which is what
 cosign 3 writes — or, the older way, under the tag `sha256-<digest>.sig`. `enclave add image`
 fetches both kinds for the image and for each platform it keeps, whether the source registry
-has the referrers API or only the fallback tag `sha256-<digest>`.
+has the referrers API or only the fallback tag `sha256-<digest>`. `sync` looks again for an
+image it already has, so an image signed after it was added gets its signature on the next
+`sync`.
 
 They travel with the image: `save` and `load` carry them, `verify` checks them, `remove`
 takes them away with the image, and `copy` pushes them, maintaining the fallback tag on a
@@ -356,10 +360,10 @@ repository signed by a private authority, add that authority to the system store
   known in advance.
 - Signatures and other referrers are stored and served, not verified: enclave does not check
   a signature against a key or a policy, it carries it so the site can.
-- Referrers are looked up when an image is added, one level deep, for the image and its kept
-  platform manifests. A signature made later is picked up by `add image` again, not by a
-  `sync` that finds the image already stored. Referrers that are themselves an index, and
-  referrers of charts, are not fetched. The older `.sig` tag is looked up for the image's
+- Referrers are looked up one level deep, for the image and its kept platform manifests, when
+  an image is added and each time `sync` finds it already stored. The images a chart deploys
+  are looked at again only by `add chart`, not by a `sync` that finds the chart already
+  stored. Referrers that are themselves an index, and referrers of charts, are not fetched. The older `.sig` tag is looked up for the image's
   top-level digest only.
 - An image added with `--platform` keeps its original index, so its digest and signature stay
   valid. Only the image manifests and layers of the other platforms are left out; index

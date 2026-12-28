@@ -14,12 +14,16 @@ when it does.
   `auths` or no credentials.
 - Identity tokens, from `identitytoken` in `auths` or from a helper, are exchanged at the
   registry's token endpoint for an access token.
-
 - `sync` adds several images, charts and files at once, as many as `--jobs` allows, and still
   reports them in the manifest's order.
+- `sync` looks for signatures and other referrers of images it already has, so an image signed
+  after it was added gets the signature on the next `sync`. Only what is new is fetched and
+  reported, and a registry that cannot be reached is a warning, not a failure.
 
 ### Changed
 
+- A `sync` of images that are all stored still asks their registries about new signatures and
+  referrers; `signatures: false` on an image turns that off.
 - Progress lines about an image start with its name, so that lines of images added at the
   same time can be told apart.
 
