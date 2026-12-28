@@ -6,6 +6,8 @@ when it does.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-28
+
 ### Changed
 
 - A manifest, `Chart.yaml` or index that holds more than one YAML document is rejected with a
@@ -65,6 +67,7 @@ The first published release.
 - Static Linux binaries for amd64 and arm64 with a `SHA256SUMS` file, and a multi-architecture
   image, `ghcr.io/wrkode/enclave`.
 
-[Unreleased]: https://github.com/wrkode/enclave/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/wrkode/enclave/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/wrkode/enclave/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/wrkode/enclave/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/wrkode/enclave/releases/tag/v0.2.0
