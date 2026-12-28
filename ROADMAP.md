@@ -6,8 +6,7 @@ something, or to say that an item matters to you, open an issue.
 
 ## Next
 
-- **Referrers on sync.** Let `sync` look up referrers for an image it already has, so that a
-  signature made after the image was added is picked up without a separate `add image`.
+Nothing at the moment. Items move here from Later when work on them starts.
 
 ## Later
 

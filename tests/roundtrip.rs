@@ -404,7 +404,7 @@ async fn file_survives_download_then_save_load_and_extract() {
 }
 
 #[tokio::test]
-async fn sync_adds_everything_once_and_needs_no_network_the_second_time() {
+async fn sync_adds_everything_once_and_fetches_nothing_again_the_second_time() {
     let dir = tempfile::tempdir().unwrap();
     let source = new_store(dir.path(), "source");
     put_image(&source, SOURCE_IMAGE, 12);
@@ -458,13 +458,28 @@ spec:
     assert_verified(&target);
     let after_first = entry_digests(&target);
 
-    // With both servers gone, a second run can only succeed by not fetching anything.
+    // With both servers gone, a second run can only succeed by not fetching anything. Looking
+    // for new signatures of the image fails, and is reported once without failing the image.
     drop(registry);
     drop(files);
-    let second = sync(&target, &client(), &manifest, dir.path(), helm, &Silent)
+    let recorder = Recorder::default();
+    let second = sync(&target, &client(), &manifest, dir.path(), helm, &recorder)
         .await
         .unwrap();
     assert!(second.failed.is_empty(), "{:?}", second.failed);
+    let warnings: Vec<String> = recorder
+        .lines
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.starts_with("warning:"))
+        .cloned()
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("could not look for new signatures or referrers"),
+        "{warnings:?}"
+    );
     assert!(second.added.is_empty(), "{:?}", second.added);
     assert_eq!(second.present.len(), 4);
     assert_eq!(entry_digests(&target), after_first);

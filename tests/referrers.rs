@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::path::Path;
 use std::sync::Arc;
 
 use common::*;
@@ -10,6 +11,7 @@ use enclave::archive;
 use enclave::copy::{copy, CopyOptions};
 use enclave::digest::Digest;
 use enclave::image::{add_image, ImageOptions};
+use enclave::manifest::{sync, ContentManifest};
 use enclave::oci::{Platform, MEDIA_OCI_INDEX};
 use enclave::reference::Reference;
 use enclave::referrers::fallback_tag;
@@ -324,6 +326,124 @@ async fn no_signatures_skips_referrers_too() {
     assert_eq!(outcome.referrers, 0);
     assert!(referrer_digests(&pulled).is_empty());
     assert_eq!(pulled.entries().unwrap().len(), 1);
+}
+
+fn sync_manifest(server: &Server, platforms: &str) -> ContentManifest {
+    ContentManifest::parse(&format!(
+        "apiVersion: enclave.wrkode.dev/v1alpha1\nkind: ContentManifest\nspec:\n  images:\n    \
+         - ref: {}/team/demo:1.0\n      platforms: [{platforms}]\n      plainHttp: true\n",
+        server.host()
+    ))
+    .unwrap()
+}
+
+async fn sync_with(store: &Store, manifest: &ContentManifest, out: &Recorder) {
+    let report = sync(
+        store,
+        &client(),
+        manifest,
+        Path::new("."),
+        Path::new("helm"),
+        out,
+    )
+    .await
+    .unwrap();
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+}
+
+#[tokio::test]
+async fn sync_picks_up_signatures_and_referrers_published_after_the_image_was_added() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = new_store(dir.path(), "source");
+    let image = put_image(&source, IMAGE, 81);
+    put_referrer(&source, REPOSITORY, &image.index, BUNDLE_TYPE, b"first");
+    let server = start(serve::registry::router(source.clone())).await;
+    let manifest = sync_manifest(&server, "");
+    let pulled = new_store(dir.path(), "pulled");
+    sync_with(&pulled, &manifest, &Recorder::default()).await;
+    assert_eq!(referrer_digests(&pulled).len(), 1);
+
+    // Signed again after the first sync: a referrer on a platform and a signature tag.
+    let later = put_referrer(&source, REPOSITORY, &image.arm64, BUNDLE_TYPE, b"later");
+    put_signature(&source, REPOSITORY, &image.index.digest);
+
+    let recorder = Recorder::default();
+    let report = sync(
+        &pulled,
+        &client(),
+        &manifest,
+        Path::new("."),
+        Path::new("helm"),
+        &recorder,
+    )
+    .await
+    .unwrap();
+    assert!(report.added.is_empty(), "{:?}", report.added);
+    assert_eq!(report.present.len(), 1);
+    let text = recorder.text();
+    assert!(text.contains("new signature stored"), "{text}");
+    assert!(text.contains("1 new referrer(s) stored"), "{text}");
+    assert!(referrer_digests(&pulled).contains(later.digest.as_str()));
+    assert_eq!(referrer_digests(&pulled), referrer_digests(&source));
+    assert!(pulled
+        .entries()
+        .unwrap()
+        .iter()
+        .any(|e| e.kind == Kind::Signature));
+    assert_eq!(blob_names(&pulled), blob_names(&source));
+    assert_verified(&pulled);
+
+    // Nothing new the third time, so nothing is said about it.
+    let recorder = Recorder::default();
+    sync_with(&pulled, &manifest, &recorder).await;
+    assert!(!recorder.text().contains("stored"), "{}", recorder.text());
+}
+
+#[tokio::test]
+async fn a_stored_image_kept_for_one_platform_is_asked_about_that_platform_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = new_store(dir.path(), "source");
+    let image = put_image(&source, IMAGE, 82);
+    let server = start(serve::registry::router(source.clone())).await;
+    let manifest = sync_manifest(&server, "linux/amd64");
+    let pulled = new_store(dir.path(), "pulled");
+    sync_with(&pulled, &manifest, &Recorder::default()).await;
+    assert!(referrer_digests(&pulled).is_empty());
+
+    let on_amd64 = put_referrer(&source, REPOSITORY, &image.amd64, BUNDLE_TYPE, b"amd64");
+    put_referrer(&source, REPOSITORY, &image.arm64, BUNDLE_TYPE, b"arm64");
+    sync_with(&pulled, &manifest, &Recorder::default()).await;
+    assert_eq!(
+        referrer_digests(&pulled),
+        [on_amd64.digest.to_string()].into_iter().collect()
+    );
+    assert_verified(&pulled);
+}
+
+#[tokio::test]
+async fn a_stored_image_without_signatures_asks_the_registry_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = new_store(dir.path(), "source");
+    put_image(&source, IMAGE, 83);
+    let server = start(serve::registry::router(source.clone())).await;
+    let image = reference(&server, "team/demo:1.0");
+    let options = ImageOptions {
+        signatures: false,
+        skip_if_present: true,
+        ..plain_http()
+    };
+    let pulled = new_store(dir.path(), "pulled");
+    add_image(&pulled, &client(), &image, &options, &Silent)
+        .await
+        .unwrap();
+
+    drop(server);
+    let recorder = Recorder::default();
+    let outcome = add_image(&pulled, &client(), &image, &options, &recorder)
+        .await
+        .unwrap();
+    assert!(outcome.already_present);
+    assert!(recorder.text().is_empty(), "{}", recorder.text());
 }
 
 #[tokio::test]

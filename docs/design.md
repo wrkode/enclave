@@ -178,6 +178,15 @@ served under the same tag.
 For both, nothing found is normal and silent, and a failure to fetch is a warning that does
 not fail the image. `--no-signatures`, or `signatures: false` in a manifest, skips both.
 
+**Signed later.** A signature is often made after the image is published, so an image that
+`sync` (or `add chart` for the images it finds) finds already stored is asked about again:
+the signature tag of its top-level digest, and the referrers of the image and of each platform
+manifest the store holds for it. Only what the store does not hold yet is fetched, and only a
+signature or referrer that is new is reported. The signature tag is asked first; when that
+request fails, for example because the registry cannot be reached, a single warning is given
+and the referrers are not asked about, so a second run of `sync` without network still
+succeeds.
+
 Signatures and referrers belong to their subject. They are ordinary index entries, so
 archives carry them and `verify` checks them, and they are removed when no image entry of the
 same repository holds their subject any more: when the image is removed, or when its tag is
