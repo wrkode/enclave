@@ -497,13 +497,13 @@ spec:
     assert!(
         warnings
             .iter()
-            .any(|w| w.contains("could not look for new signatures or referrers")),
+            .all(|w| w.contains("could not look for new signatures or referrers")),
         "{warnings:?}"
     );
     assert!(
         warnings
             .iter()
-            .any(|w| w.starts_with("warning: demo:1.2.3: could not list the referrers of")),
+            .any(|w| w.starts_with("warning: demo:1.2.3: ")),
         "{warnings:?}"
     );
     assert!(second.added.is_empty(), "{:?}", second.added);

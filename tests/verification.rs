@@ -3,93 +3,27 @@
 
 mod common;
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use base64::Engine;
 use common::*;
 use enclave::archive;
 use enclave::image::{add_image, ImageOptions};
 use enclave::manifest::{sync, ContentManifest};
-use enclave::oci::{Manifest, ANN_SUBJECT, MEDIA_OCI_MANIFEST};
 use enclave::reference::Reference;
 use enclave::report::Silent;
 use enclave::serve;
 use enclave::store::{Kind, Store};
 use enclave::verify::Policy;
 use enclave::Error;
-use ring::rand::SystemRandom;
-use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 
 const IMAGE: &str = "registry.example.test/team/demo:1.0";
 const REPOSITORY: &str = "registry.example.test/team/demo";
 
-struct Key {
-    pair: EcdsaKeyPair,
-    pem: String,
-}
-
-// A P-256 key, with its public half written the way `cosign generate-key-pair` writes it.
-fn key() -> Key {
-    let rng = SystemRandom::new();
-    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
-    let pair =
-        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
-    // SubjectPublicKeyInfo for id-ecPublicKey on prime256v1, then the 65-byte point.
-    let mut spki = vec![
-        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
-        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
-    ];
-    spki.extend_from_slice(pair.public_key().as_ref());
-    let body = base64::engine::general_purpose::STANDARD.encode(&spki);
-    let pem = format!("-----BEGIN PUBLIC KEY-----\n{body}\n-----END PUBLIC KEY-----\n");
-    Key { pair, pem }
-}
-
-// Signs `subject` the way cosign did before bundles: a payload naming the image, and its
-// signature in an annotation, under the signature tag.
+// Signs `subject` the way cosign did before bundles, under the signature tag.
 fn sign(store: &Store, key: &Key, subject: &enclave::digest::Digest) {
-    let payload = format!(
-        "{{\"critical\":{{\"identity\":{{\"docker-reference\":\"{REPOSITORY}\"}},\"image\":{{\"docker-manifest-digest\":\"{subject}\"}},\"type\":\"cosign container image signature\"}},\"optional\":null}}"
-    );
-    let signature = key
-        .pair
-        .sign(&SystemRandom::new(), payload.as_bytes())
-        .unwrap();
-    let mut layer = blob(
-        store,
-        payload.as_bytes(),
-        "application/vnd.dev.cosign.simplesigning.v1+json",
-    );
-    layer.annotations.insert(
-        "dev.cosignproject.cosign/signature".to_string(),
-        base64::engine::general_purpose::STANDARD.encode(signature.as_ref()),
-    );
-    let manifest = Manifest {
-        schema_version: 2,
-        media_type: Some(MEDIA_OCI_MANIFEST.to_string()),
-        artifact_type: None,
-        config: blob(store, b"{}", "application/vnd.oci.image.config.v1+json"),
-        layers: vec![layer],
-        subject: None,
-        annotations: BTreeMap::new(),
-    };
-    let mut descriptor = blob(
-        store,
-        &serde_json::to_vec(&manifest).unwrap(),
-        MEDIA_OCI_MANIFEST,
-    );
-    descriptor
-        .annotations
-        .insert(ANN_SUBJECT.to_string(), subject.to_string());
-    store
-        .put_entry(
-            &format!("{REPOSITORY}:sha256-{}.sig", subject.hex()),
-            Kind::Signature,
-            descriptor,
-        )
-        .unwrap();
+    let name = format!("{REPOSITORY}:sha256-{}.sig", subject.hex());
+    sign_as(store, key, subject, REPOSITORY, &name, None);
 }
 
 fn policy(dir: &Path, key: &Key, pattern: &str) -> Arc<Policy> {

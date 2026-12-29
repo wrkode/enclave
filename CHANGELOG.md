@@ -6,6 +6,21 @@ when it does.
 
 ## [Unreleased]
 
+### Added
+
+- Verification of charts. A policy can list rules under `charts`, matched against the chart's
+  name, and then `add chart`, `sync`, `load` and `verify --policy` check charts the way they
+  check images: one that fails is not recorded, or, already stored, is reported. A chart from a
+  classic repository has no signatures, so a rule that matches it refuses it before it is
+  downloaded. A policy without `charts` leaves charts unchecked, as before.
+- Charts from a registry come with the cosign signature under their `.sig` tag, which is what
+  cosign 2 writes, as images do. It is filed, served, copied and removed with the chart, and
+  `sync` looks again for it.
+
+### Changed
+
+- `load --policy` now says how many items, rather than images, fail the policy.
+
 ## [0.10.0] - 2026-12-29
 
 ### Added

@@ -397,11 +397,98 @@ fn a_policy_is_checked_when_it_is_read() {
         parse("  images:\n    - match: \"*\"\n      keys: [cosign.pub]\n      extra: 1\n").is_err()
     );
     assert!(parse("  unmatched: maybe\n").is_err());
+    assert!(parse("  charts:\n    - match: demo\n")
+        .unwrap_err()
+        .contains("needs keys or identities"));
     assert!(Policy::parse(
         "apiVersion: enclave.wrkode.dev/v1alpha1\nkind: ContentManifest\nspec: {}\n",
         &fixtures()
     )
     .is_err());
+}
+
+fn check_chart(
+    policy: &Policy,
+    fixture: &Fixture,
+    name: &str,
+) -> std::result::Result<Option<String>, String> {
+    policy
+        .check_chart(&fixture.store, name, &fixture.subject, &fixture.entries)
+        .map(|v| v.map(|v| v.0))
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn charts_are_checked_against_the_rules_for_charts_by_name() {
+    let keys = "      keys: [cosign.pub]\n";
+    let charts = policy(&format!("  charts:\n    - match: \"de*\"\n{keys}"));
+    assert!(charts.covers_charts());
+    for name in ["cosign-key-bundle", "cosign-key-legacy"] {
+        let fixture = load(name);
+        let verified = check_chart(&charts, &fixture, "demo:1.0.0").unwrap();
+        assert_eq!(
+            verified.as_deref(),
+            Some("signed with the key cosign.pub"),
+            "{name}"
+        );
+    }
+
+    // The rules for images are matched against repositories and leave charts unchecked.
+    let fixture = load("cosign-key-legacy");
+    let images = policy(&format!("  images:\n    - match: \"*\"\n{keys}"));
+    assert!(!images.covers_charts());
+    assert_eq!(check_chart(&images, &fixture, "demo:1.0.0").unwrap(), None);
+    assert_eq!(images.check_unsigned_chart("demo").unwrap(), None);
+    let error = check(&charts, &fixture, "registry.example.test/demo:1").unwrap_err();
+    assert!(
+        error.contains("no rule of the policy matches it"),
+        "{error}"
+    );
+
+    // A chart no rule matches follows unmatched.
+    let error = check_chart(&charts, &fixture, "other:1.0.0").unwrap_err();
+    assert!(error.contains("other:1.0.0"), "{error}");
+    assert!(
+        error.contains("no rule of the policy matches it"),
+        "{error}"
+    );
+    let allowing = policy(&format!(
+        "  charts:\n    - match: demo\n{keys}  unmatched: allow\n"
+    ));
+    assert_eq!(
+        check_chart(&allowing, &fixture, "other:1.0.0").unwrap(),
+        Some("no rule matches; the policy allows it".to_string())
+    );
+
+    // A chart from a classic repository has no signatures to satisfy a rule.
+    let error = charts.check_unsigned_chart("demo").unwrap_err().to_string();
+    assert!(error.contains("carries no signatures"), "{error}");
+    assert!(error.contains("rule for de*"), "{error}");
+    assert!(allowing.check_unsigned_chart("other").unwrap().is_some());
+
+    // The payload names the chart a signature is for.
+    let other = Digest::of(b"another chart");
+    let mut moved = load("cosign-key-legacy");
+    moved.entries[0]
+        .descriptor
+        .annotations
+        .insert(ANN_SUBJECT.to_string(), other.to_string());
+    moved.subject = other;
+    let error = check_chart(&charts, &moved, "demo:1.0.0").unwrap_err();
+    assert!(error.contains("for another chart"), "{error}");
+}
+
+#[test]
+fn keyless_rules_for_charts_load_the_trusted_root() {
+    let fixture = load("k8s-pause-keyless");
+    let rule = identity_rule("registry.k8s.io/*", GOOGLE, K8S_IDENTITY, "")
+        .replace("  images:", "  charts:")
+        .replace("registry.k8s.io/*", "pause");
+    let verified = check_chart(&policy(&rule), &fixture, "pause:3.10").unwrap();
+    assert_eq!(
+        verified,
+        Some(format!("signed by {K8S_IDENTITY} ({GOOGLE})"))
+    );
 }
 
 #[test]

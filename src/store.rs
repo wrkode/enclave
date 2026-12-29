@@ -108,12 +108,12 @@ impl Entry {
         }
     }
 
-    /// The name of a chart entry, or of the chart a referrer entry is about.
+    /// The name of a chart entry, or of the chart a signature or referrer entry is about.
     pub fn chart(&self) -> Option<&str> {
         match self.kind {
             Kind::Chart => self.name.split(':').next(),
-            Kind::Referrer => self.annotation(ANN_CHART_NAME),
-            Kind::Image | Kind::Signature | Kind::File => None,
+            Kind::Signature | Kind::Referrer => self.annotation(ANN_CHART_NAME),
+            Kind::Image | Kind::File => None,
         }
     }
 
@@ -137,8 +137,8 @@ impl Entry {
     }
 }
 
-// Signatures and referrers of an image belong with its repository; referrers of a chart
-// belong with the chart's name, under which the chart and they are served.
+// Signatures and referrers of an image belong with its repository; those of a chart belong
+// with the chart's name, under which the chart and they are served.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Owner {
     Repository(String),

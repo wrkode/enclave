@@ -361,18 +361,31 @@ async fn run(cli: Cli) -> Result<()> {
             options.add_images = add_images;
             options.plain_http = fetch.plain_http;
             options.helm = helm.helm;
+            options.policy = policy(&policy_file)?;
             options.image = ImageOptions {
                 skip_if_present: true,
-                ..fetch.options(policy(&policy_file)?)?
+                ..fetch.options(options.policy.clone())?
             };
             let outcome = add_chart(&store, &client(jobs)?, &name, &options, &out).await?;
+            let mut extras = Vec::new();
+            if outcome.signature {
+                extras.push("signature stored".to_string());
+            }
             if outcome.referrers > 0 {
-                println!(
-                    "added {} {} ({} referrer(s) stored)",
-                    outcome.name, outcome.digest, outcome.referrers
-                );
-            } else {
+                extras.push(format!("{} referrer(s) stored", outcome.referrers));
+            }
+            if outcome.verified.is_some() {
+                extras.push("verified".to_string());
+            }
+            if extras.is_empty() {
                 println!("added {} {}", outcome.name, outcome.digest);
+            } else {
+                println!(
+                    "added {} {} ({})",
+                    outcome.name,
+                    outcome.digest,
+                    extras.join(", ")
+                );
             }
             for image in &outcome.images {
                 println!("added {image}");
@@ -467,10 +480,16 @@ async fn run(cli: Cli) -> Result<()> {
                 let mut report = store.verify()?;
                 if let Some(policy) = policy {
                     let entries = store.entries()?;
-                    for image in entries.iter().filter(|e| e.kind == Kind::Image) {
-                        match policy.check(&store, &image.name, &image.descriptor.digest, &entries)
-                        {
-                            Ok(verified) => println!("verified {}: {}", image.name, verified.0),
+                    for entry in &entries {
+                        let (name, digest) = (&entry.name, &entry.descriptor.digest);
+                        let checked = match entry.kind {
+                            Kind::Image => policy.check(&store, name, digest, &entries).map(Some),
+                            Kind::Chart => policy.check_chart(&store, name, digest, &entries),
+                            _ => continue,
+                        };
+                        match checked {
+                            Ok(Some(verified)) => println!("verified {name}: {}", verified.0),
+                            Ok(None) => {}
                             Err(e) => report.problems.push(e.to_string()),
                         }
                     }
