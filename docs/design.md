@@ -90,7 +90,7 @@ Entries written by other tools have no kind annotation and are treated as images
 | Kind | Name | Example |
 | --- | --- | --- |
 | image | The fully qualified reference | `docker.io/library/busybox:1.36`, `ghcr.io/org/app@sha256:...` |
-| signature | The image repository with the signature tag | `registry.k8s.io/pause:sha256-<hex>.sig` |
+| signature | The image repository, or the chart's name, with the signature tag | `registry.k8s.io/pause:sha256-<hex>.sig`, `podinfo:sha256-<hex>.sig` |
 | referrer | The repository it was fetched from, with the referrer's own digest | `ghcr.io/org/app@sha256:...` |
 | chart | `<chart>:<version>` with `+` written as `_` | `podinfo:6.9.4`, `demo:1.2.3_build.5` |
 | file | A single flat file name | `rootfs.squashfs` |
@@ -174,18 +174,17 @@ fetched and stored with their blobs before it, and like an image index it may no
 further indexes. Lookup goes one level deep: referrers of referrers are not followed.
 
 **Charts.** A chart pulled from a registry keeps its manifest byte for byte, so it has the
-digest it has upstream and its referrers still name it. They are looked up in the chart's
-repository the same way, when the chart is added and when `sync` finds it already stored, and
-filed with the chart: the entry carries the chart's name in `dev.wrkode.enclave.chart.name`,
-which makes the registry serve it, and `copy` push it, under the chart's name rather than the
-repository it came from. A chart from a classic repository gets a manifest built by enclave,
-which nothing upstream refers to, so it is not asked about. The older signature tag is not
-looked up for charts.
+digest it has upstream and its signature and referrers still name it. They are looked up in
+the chart's repository the same way, when the chart is added and when `sync` finds it already
+stored, and filed with the chart: the entry carries the chart's name in
+`dev.wrkode.enclave.chart.name`, which makes the registry serve it, and `copy` push it, under
+the chart's name rather than the repository it came from. A chart from a classic repository
+gets a manifest built by enclave, which nothing upstream refers to, so it is not asked about.
 
 **The older signature tag.** Signatures made before referrers existed are plain artifacts
 under the tag `sha256-<hex of the image digest>.sig`, with no `subject`. That tag is still
-looked up, for the image's top-level digest, and stored as an entry of kind `signature`
-served under the same tag.
+looked up, for an image's top-level digest and for a chart from a registry, and stored as an
+entry of kind `signature` served under the same tag.
 
 For both, nothing found is normal and silent, and a failure to fetch is a warning that does
 not fail the image or chart. `--no-signatures`, or `signatures: false` in a manifest, skips
@@ -194,7 +193,7 @@ both; on a chart it applies to the chart and to the images it finds.
 **Signed later.** A signature is often made after the image is published, so an image that
 `sync` (or `add chart` for the images it finds) finds already stored is asked about again:
 the signature tag of its top-level digest, and the referrers of the image and of each platform
-manifest the store holds for it. Only what the store does not hold yet is fetched, and only a
+manifest the store holds for it. A chart from a registry is asked about the same way. Only what the store does not hold yet is fetched, and only a
 signature or referrer that is new is reported. The signature tag is asked first; when that
 request fails, for example because the registry cannot be reached, a single warning is given
 and the referrers are not asked about, so a second run of `sync` without network still
@@ -202,8 +201,8 @@ succeeds.
 
 Signatures and referrers belong to their subject. They are ordinary index entries, so
 archives carry them and `verify` checks them, and they are removed when no image entry of the
-same repository, or for a chart's referrers no chart of that name, holds their subject any
-more: when the image or chart is removed, or when its tag or version is added again and now
+same repository, or for a chart's signature and referrers no chart of that name, holds their
+subject any more: when the image or chart is removed, or when its tag or version is added again and now
 names another digest. With a platform filter, the referrers of the index and of the kept
 platforms are stored, and those of the platforms left out are not. `list` counts referrers on
 the image's or chart's row and gives each its own entry in `-o json`.
@@ -213,17 +212,24 @@ can. With a verification policy it also checks them, as described next.
 
 ### Verification
 
-A policy is a list of rules matched against an image's registry and repository; the first
-that matches decides, and an image no rule matches is refused unless the policy allows it. A
-rule lists public keys, identities (an OIDC issuer and a certificate subject), or both, and
-optionally attestation predicate types it accepts besides signatures.
+A policy is a list of rules for images, matched against an image's registry and repository,
+and optionally a list of rules for charts, matched against a chart's name. The first rule
+that matches decides, and an image or chart no rule matches is refused unless the policy
+allows it. A policy without rules for charts leaves charts unchecked. A rule lists public
+keys, identities (an OIDC issuer and a certificate subject), or both, and optionally
+attestation predicate types it accepts besides signatures.
 
-The candidates are the image's signature and referrer entries whose subject is the image's
+Charts are matched by name rather than by where they came from, because the name is how the
+store knows a chart: two charts of the same name and version cannot both be stored, and the
+chart is served under that name. The source is not recorded, and a chart loaded from an
+archive has none to match.
+
+The candidates are the signature and referrer entries whose subject is the image's or chart's
 own digest (signatures of single platforms do not count). Two formats are read: the older
-cosign one, where each layer of the `.sig` manifest is a payload naming the image digest
-with the signature, and for keyless signing the certificate and Rekor entry, in annotations;
-and Sigstore bundles, holding a DSSE envelope with an in-toto statement whose subject is the
-image digest, or a signature over the image manifest itself. A key signature passes when one
+cosign one, where each layer of the `.sig` manifest is a payload naming the digest with the
+signature, and for keyless signing the certificate and Rekor entry, in annotations; and
+Sigstore bundles, holding a DSSE envelope with an in-toto statement whose subject is the
+digest, or a signature over the manifest itself. A key signature passes when one
 of the rule's keys verifies it (ECDSA P-256 or P-384, Ed25519, or RSA).
 
 A keyless signature passes when all of these hold:
@@ -239,10 +245,13 @@ A keyless signature passes when all of these hold:
 - its issuer extension equals a rule identity's issuer and one of its email or URI subject
   names matches that identity's subject.
 
-When an image is added, its signatures and referrers are fetched first, their blobs stored,
-and the check made; only then are the image and its signature entries written to the index,
-in one update. A refused image therefore leaves no entry behind. `load` checks every image of
-the incoming index the same way before merging it.
+When an image or a chart from a registry is added, its signatures and referrers are fetched
+first, their blobs stored, and the check made; only then are it and its signature entries
+written to the index, in one update. A refused image or chart therefore leaves no entry
+behind. A chart from a classic repository has no signatures, so the policy decides on its name
+before anything is downloaded: it passes only when no rule for charts matches it and the
+policy allows what no rule matches. `load` checks every image and chart of the incoming index
+the same way before merging it.
 
 The DER needed for keys and certificate fields is read by a small strict reader in
 `verify::der`; chain validation and signature algorithms come from rustls-webpki and ring,
@@ -411,7 +420,7 @@ index over the stored charts, so the server can be used with `helm pull --repo`.
   refused client never reaches the HTTP handlers.
 
 - **Signature verification.** Optional, with a policy; see Verification above. It refuses
-  rather than warns, and a refused image is never recorded.
+  rather than warns, and a refused image or chart is never recorded.
 
 What it does not do: authenticate clients of the servers unless given a client CA, verify signatures unless given a
 policy, or protect against someone with write access to the store directory.
@@ -444,6 +453,6 @@ all come from that stage.
 | `archive` | `save` and `load` |
 | `serve` | The registry and file servers |
 | `referrers` | Finding, storing and listing what refers to an image |
-| `verify` | Verification policies: key and keyless signature checks |
+| `verify` | Verification policies for images and charts: key and keyless signature checks |
 | `extract`, `unpack`, `copy` | Writing files and charts back out; unpacking an image; pushing to another registry |
 | `main` | The command line |

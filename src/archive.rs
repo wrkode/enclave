@@ -181,7 +181,7 @@ pub fn load(store: &Store, archive: &Path) -> Result<LoadReport> {
     load_with_policy(store, archive, None)
 }
 
-/// Like [`load`], and with a policy, the archive is refused unless every image in it
+/// Like [`load`], and with a policy, the archive is refused unless every image and chart in it
 /// satisfies the policy.
 pub fn load_with_policy(
     store: &Store,
@@ -257,17 +257,19 @@ fn load_from_with_policy(
         known.extend(incoming.iter().cloned());
         let refused: Vec<String> = incoming
             .iter()
-            .filter(|e| e.kind == Kind::Image)
             .filter_map(|e| {
-                policy
-                    .check(store, &e.name, &e.descriptor.digest, &known)
-                    .err()
-                    .map(|error| error.to_string())
+                let (name, digest) = (&e.name, &e.descriptor.digest);
+                let checked = match e.kind {
+                    Kind::Image => policy.check(store, name, digest, &known).map(Some),
+                    Kind::Chart => policy.check_chart(store, name, digest, &known),
+                    _ => return None,
+                };
+                checked.err().map(|error| error.to_string())
             })
             .collect();
         if !refused.is_empty() {
             return Err(Error::Other(format!(
-                "the archive was not loaded, because {} image(s) do not satisfy the policy: {}",
+                "the archive was not loaded, because {} item(s) do not satisfy the policy: {}",
                 refused.len(),
                 refused.join("; ")
             )));

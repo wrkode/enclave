@@ -36,10 +36,15 @@ pub struct Served {
 }
 
 /// Maps an entry to a repository and tag: images drop their registry host, charts and their
-/// referrers are served under the chart name, files under `files/<name>:latest`.
+/// signatures and referrers are served under the chart name, files under `files/<name>:latest`.
 pub fn served(entry: &Entry) -> Option<Served> {
     let (host, repository, tag) = match entry.kind {
         Kind::Referrer if entry.chart().is_some() => (None, entry.chart()?.to_string(), None),
+        // A chart's signature is filed as `<chart>:sha256-<hex>.sig`.
+        Kind::Signature if entry.chart().is_some() => {
+            let (_, tag) = entry.name.split_once(':')?;
+            (None, entry.chart()?.to_string(), Some(tag.to_string()))
+        }
         Kind::Image | Kind::Signature | Kind::Referrer => {
             let reference = Reference::parse(&entry.name).ok()?;
             (

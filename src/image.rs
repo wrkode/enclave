@@ -238,7 +238,11 @@ async fn refresh_signatures(
         let before = store
             .find(&signature_name(remote, top))?
             .map(|e| e.descriptor.digest);
-        match store_signature(store, client, remote, top, &fetched, &mut counters, out).await {
+        let name = signature_name(remote, top);
+        let stored = store_signature(store, client, remote, top, &fetched, &mut counters, out)
+            .await
+            .and_then(|descriptor| make_entry(&name, Kind::Signature, descriptor));
+        match stored {
             Ok(entry) => {
                 if before.as_ref() != Some(&entry.descriptor.digest) {
                     outcome.signature = true;
@@ -506,7 +510,15 @@ async fn add_signature(
     let result = match client.manifest(remote, &tag).await {
         Ok(None) => return None,
         Ok(Some(fetched)) => {
-            store_signature(store, client, remote, subject, &fetched, counters, out).await
+            store_signature(store, client, remote, subject, &fetched, counters, out)
+                .await
+                .and_then(|descriptor| {
+                    make_entry(
+                        &signature_name(remote, subject),
+                        Kind::Signature,
+                        descriptor,
+                    )
+                })
         }
         Err(e) => Err(e),
     };
@@ -515,6 +527,24 @@ async fn add_signature(
         .ok()
 }
 
+/// Stores the cosign signature `fetched`, published under the `.sig` tag of `subject`, as an
+/// entry named `name`. The blobs it needs are pulled from `remote` unless already stored.
+pub(crate) async fn store_signature_as(
+    store: &Store,
+    client: &RegistryClient,
+    remote: &Remote,
+    subject: &Digest,
+    fetched: &FetchedManifest,
+    name: &str,
+    out: &dyn Reporter,
+) -> Result<Entry> {
+    let mut counters = Counters::default();
+    let descriptor =
+        store_signature(store, client, remote, subject, fetched, &mut counters, out).await?;
+    make_entry(name, Kind::Signature, descriptor)
+}
+
+// Pulls what the signature needs and stores it; returns its descriptor, naming its subject.
 async fn store_signature(
     store: &Store,
     client: &RegistryClient,
@@ -523,7 +553,7 @@ async fn store_signature(
     fetched: &FetchedManifest,
     counters: &mut Counters,
     out: &dyn Reporter,
-) -> Result<Entry> {
+) -> Result<Descriptor> {
     let tag = signature_tag(subject);
     let Document::Manifest(manifest) = Document::parse(&fetched.bytes, &tag)? else {
         return Err(Error::Unsupported(
@@ -538,11 +568,7 @@ async fn store_signature(
     descriptor
         .annotations
         .insert(ANN_SUBJECT.to_string(), subject.to_string());
-    make_entry(
-        &signature_name(remote, subject),
-        Kind::Signature,
-        descriptor,
-    )
+    Ok(descriptor)
 }
 
 fn signature_name(remote: &Remote, subject: &Digest) -> String {

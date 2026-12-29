@@ -1,5 +1,5 @@
-//! Checking image signatures against a verification policy: public keys, or Sigstore
-//! identities for keyless signatures.
+//! Checking the signatures of images and charts against a verification policy: public keys,
+//! or Sigstore identities for keyless signatures.
 
 pub mod der;
 pub mod keys;
@@ -54,6 +54,8 @@ struct PolicySpec {
     unmatched: Unmatched,
     #[serde(default)]
     images: Vec<RuleSpec>,
+    #[serde(default)]
+    charts: Option<Vec<RuleSpec>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -95,12 +97,31 @@ struct Rule {
     attestations: Vec<String>,
 }
 
-/// Which images must be signed, and by whom.
+/// Which images and charts must be signed, and by whom.
 #[derive(Debug)]
 pub struct Policy {
     rules: Vec<Rule>,
+    /// Rules for charts; `None` when the policy has no `charts` section and leaves charts
+    /// unchecked.
+    chart_rules: Option<Vec<Rule>>,
     allow_unmatched: bool,
     root: Option<TrustedRoot>,
+}
+
+// What is being checked, for the messages.
+#[derive(Clone, Copy)]
+enum Subject {
+    Image,
+    Chart,
+}
+
+impl Subject {
+    fn noun(self) -> &'static str {
+        match self {
+            Subject::Image => "image",
+            Subject::Chart => "chart",
+        }
+    }
 }
 
 /// How an image passed.
@@ -115,8 +136,6 @@ impl Policy {
 
     /// Reads a policy; keys and the trusted root are read relative to `base_dir`.
     pub fn parse(text: &str, base_dir: &Path) -> Result<Self> {
-        let invalid =
-            |reason: String| Error::Other(format!("invalid verification policy: {reason}"));
         let file: PolicyFile =
             crate::yaml::from_str(text).map_err(|e| Error::yaml("verification policy", e))?;
         let _ = file.metadata;
@@ -133,39 +152,27 @@ impl Policy {
             let path = base_dir.join(name);
             std::fs::read_to_string(&path).map_err(|e| Error::path(&path, e))
         };
-        let mut rules = Vec::new();
-        for spec in file.spec.images {
-            if spec.pattern.is_empty() {
-                return Err(invalid("a rule needs match".to_string()));
-            }
-            if spec.keys.is_empty() && spec.identities.is_empty() {
-                return Err(invalid(format!(
-                    "the rule for {} needs keys or identities",
-                    spec.pattern
-                )));
-            }
-            let mut keys = Vec::new();
-            for name in &spec.keys {
-                let key = PublicKey::from_pem(&read(name)?)
-                    .map_err(|e| invalid(format!("{name}: {e}")))?;
-                keys.push((name.clone(), key));
-            }
-            for identity in &spec.identities {
-                if identity.issuer.is_empty() || identity.subject.is_empty() {
-                    return Err(invalid(format!(
-                        "an identity in the rule for {} needs issuer and subject",
-                        spec.pattern
-                    )));
-                }
-            }
-            rules.push(Rule {
-                pattern: spec.pattern,
-                keys,
-                identities: spec.identities,
-                attestations: spec.attestations,
-            });
-        }
-        let root = if rules.iter().any(|r| !r.identities.is_empty()) {
+        let rules = file
+            .spec
+            .images
+            .into_iter()
+            .map(|spec| rule(spec, &read))
+            .collect::<Result<Vec<_>>>()?;
+        let chart_rules = file
+            .spec
+            .charts
+            .map(|specs| {
+                specs
+                    .into_iter()
+                    .map(|spec| rule(spec, &read))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        let keyless = rules
+            .iter()
+            .chain(chart_rules.iter().flatten())
+            .any(|r| !r.identities.is_empty());
+        let root = if keyless {
             Some(match &file.spec.trusted_root {
                 Some(name) => TrustedRoot::parse(&read(name)?).map_err(invalid)?,
                 None => TrustedRoot::public_good(),
@@ -175,6 +182,7 @@ impl Policy {
         };
         Ok(Policy {
             rules,
+            chart_rules,
             allow_unmatched: file.spec.unmatched == Unmatched::Allow,
             root,
         })
@@ -191,28 +199,87 @@ impl Policy {
         subject: &Digest,
         entries: &[Entry],
     ) -> Result<Verified> {
-        let refused = |reason: String| Error::NotVerified {
-            name: name.to_string(),
-            reason,
-        };
         let repository = crate::reference::Reference::parse(name)
             .map(|r| format!("{}/{}", r.registry, r.repository))
-            .map_err(|e| refused(e.to_string()))?;
-        let Some(rule) = self.rules.iter().find(|r| glob(&r.pattern, &repository)) else {
-            return if self.allow_unmatched {
-                Ok(Verified(
-                    "no rule matches; the policy allows it".to_string(),
-                ))
-            } else {
-                Err(refused("no rule of the policy matches it".to_string()))
-            };
+            .map_err(|e| refused(name, e.to_string()))?;
+        let rule = self.rule_for(&self.rules, name, &repository)?;
+        let Some(rule) = rule else {
+            return Ok(allowed());
         };
+        self.check_rule(rule, Subject::Image, store, name, subject, entries)
+    }
+
+    /// True when the policy has a `charts` section, so that charts are checked at all.
+    pub fn covers_charts(&self) -> bool {
+        self.chart_rules.is_some()
+    }
+
+    /// Checks the chart filed as `name` (`<chart>:<version>`), whose manifest is `subject`,
+    /// the way [`Policy::check`] checks an image, with the rules for charts matched against
+    /// the chart's name. `None` when the policy leaves charts unchecked.
+    pub fn check_chart(
+        &self,
+        store: &Store,
+        name: &str,
+        subject: &Digest,
+        entries: &[Entry],
+    ) -> Result<Option<Verified>> {
+        let Some(rules) = &self.chart_rules else {
+            return Ok(None);
+        };
+        let chart = name.split(':').next().unwrap_or(name);
+        match self.rule_for(rules, name, chart)? {
+            None => Ok(Some(allowed())),
+            Some(rule) => self
+                .check_rule(rule, Subject::Chart, store, name, subject, entries)
+                .map(Some),
+        }
+    }
+
+    /// Decides on the chart `chart` from a classic repository before it is fetched. Such a
+    /// chart has no signatures, so it passes only when no rule for charts matches it and the
+    /// policy allows what no rule matches. `None` when the policy leaves charts unchecked.
+    pub fn check_unsigned_chart(&self, chart: &str) -> Result<Option<Verified>> {
+        let Some(rules) = &self.chart_rules else {
+            return Ok(None);
+        };
+        match self.rule_for(rules, chart, chart)? {
+            None => Ok(Some(allowed())),
+            Some(rule) => Err(refused(
+                chart,
+                format!(
+                    "it comes from a chart repository, which carries no signatures, and the rule for {} requires one",
+                    rule.pattern
+                ),
+            )),
+        }
+    }
+
+    // The first rule whose pattern matches `key`; `None` when no rule does and the policy
+    // allows that.
+    fn rule_for<'a>(&self, rules: &'a [Rule], name: &str, key: &str) -> Result<Option<&'a Rule>> {
+        match rules.iter().find(|r| glob(&r.pattern, key)) {
+            Some(rule) => Ok(Some(rule)),
+            None if self.allow_unmatched => Ok(None),
+            None => Err(refused(
+                name,
+                "no rule of the policy matches it".to_string(),
+            )),
+        }
+    }
+
+    fn check_rule(
+        &self,
+        rule: &Rule,
+        kind: Subject,
+        store: &Store,
+        name: &str,
+        subject: &Digest,
+        entries: &[Entry],
+    ) -> Result<Verified> {
         let mut reasons = Vec::new();
         let mut found = 0;
-        for entry in entries.iter().filter(|e| {
-            matches!(e.kind, Kind::Signature | Kind::Referrer)
-                && e.subject() == Some(subject.as_str())
-        }) {
+        for entry in about(entries, subject) {
             let manifest = match store.read_document(&entry.descriptor.digest) {
                 Ok(Document::Manifest(manifest)) => manifest,
                 Ok(Document::Index(_)) => continue,
@@ -226,12 +293,13 @@ impl Policy {
                     && layer.annotations.contains_key(ANN_SIGNATURE)
                 {
                     found += 1;
-                    self.blob(store, layer)
-                        .and_then(|payload| self.simple_signing(rule, subject, layer, &payload))
+                    self.blob(store, layer).and_then(|payload| {
+                        self.simple_signing(rule, kind, subject, layer, &payload)
+                    })
                 } else if layer.media_type.starts_with(BUNDLE_PREFIX) {
                     found += 1;
                     self.blob(store, layer)
-                        .and_then(|bundle| self.bundle(rule, store, subject, &bundle))
+                        .and_then(|bundle| self.bundle(rule, kind, store, subject, &bundle))
                 } else {
                     continue;
                 };
@@ -242,18 +310,24 @@ impl Policy {
             }
         }
         if found == 0 {
-            return Err(refused(format!(
-                "it has no signature, and the rule for {} requires one",
-                rule.pattern
-            )));
+            return Err(refused(
+                name,
+                format!(
+                    "it has no signature, and the rule for {} requires one",
+                    rule.pattern
+                ),
+            ));
         }
         reasons.sort();
         reasons.dedup();
-        Err(refused(format!(
-            "no signature satisfies the rule for {}: {}",
-            rule.pattern,
-            reasons.join("; ")
-        )))
+        Err(refused(
+            name,
+            format!(
+                "no signature satisfies the rule for {}: {}",
+                rule.pattern,
+                reasons.join("; ")
+            ),
+        ))
     }
 
     fn blob(&self, store: &Store, layer: &Descriptor) -> std::result::Result<Vec<u8>, String> {
@@ -268,11 +342,12 @@ impl Policy {
             .ok_or_else(|| "no trusted root for keyless signatures".to_string())
     }
 
-    // The older cosign format: a payload naming the image, its signature in an annotation,
+    // The older cosign format: a payload naming the subject, its signature in an annotation,
     // and for keyless signing the certificate and the transparency log entry next to it.
     fn simple_signing(
         &self,
         rule: &Rule,
+        kind: Subject,
         subject: &Digest,
         layer: &Descriptor,
         payload: &[u8],
@@ -284,7 +359,7 @@ impl Policy {
         if critical["type"] != "cosign container image signature"
             || critical["image"]["docker-manifest-digest"] != subject.as_str()
         {
-            return Err("a signature payload for another image".to_string());
+            return Err(format!("a signature payload for another {}", kind.noun()));
         }
         for (name, key) in &rule.keys {
             if key.verifies(payload, &signature) {
@@ -330,10 +405,11 @@ impl Policy {
     }
 
     // A Sigstore bundle: a DSSE envelope with an in-toto statement, which is what cosign 3
-    // writes, or a signature over the image manifest itself.
+    // writes, or a signature over the manifest itself.
     fn bundle(
         &self,
         rule: &Rule,
+        kind: Subject,
         store: &Store,
         subject: &Digest,
         bytes: &[u8],
@@ -363,7 +439,7 @@ impl Policy {
                     .any(|s| s["digest"]["sha256"] == subject.hex())
             });
             if !names_subject {
-                return Err("a statement about another image".to_string());
+                return Err(format!("a statement about another {}", kind.noun()));
             }
             let predicate = text(&statement["predicateType"])?;
             let what = if predicate == COSIGN_SIGN_PREDICATE {
@@ -382,7 +458,10 @@ impl Policy {
             if message_signature["messageDigest"]["algorithm"] != "SHA2_256"
                 || decode(&text(&message_signature["messageDigest"]["digest"])?)? != expected
             {
-                return Err("a message signature over something other than the image".to_string());
+                return Err(format!(
+                    "a message signature over something other than the {}",
+                    kind.noun()
+                ));
             }
             let manifest = store.read_small_blob(subject).map_err(|e| e.to_string())?;
             let signature = decode(&text(&message_signature["signature"])?)?;
@@ -455,6 +534,52 @@ impl Policy {
         }
         matching_identity(rule, &identity).map(|found| Verified(format!("{what} by {found}")))
     }
+}
+
+fn refused(name: &str, reason: String) -> Error {
+    Error::NotVerified {
+        name: name.to_string(),
+        reason,
+    }
+}
+
+fn allowed() -> Verified {
+    Verified("no rule matches; the policy allows it".to_string())
+}
+
+fn invalid(reason: String) -> Error {
+    Error::Other(format!("invalid verification policy: {reason}"))
+}
+
+fn rule(spec: RuleSpec, read: &dyn Fn(&str) -> Result<String>) -> Result<Rule> {
+    if spec.pattern.is_empty() {
+        return Err(invalid("a rule needs match".to_string()));
+    }
+    if spec.keys.is_empty() && spec.identities.is_empty() {
+        return Err(invalid(format!(
+            "the rule for {} needs keys or identities",
+            spec.pattern
+        )));
+    }
+    let mut keys = Vec::new();
+    for name in &spec.keys {
+        let key = PublicKey::from_pem(&read(name)?).map_err(|e| invalid(format!("{name}: {e}")))?;
+        keys.push((name.clone(), key));
+    }
+    for identity in &spec.identities {
+        if identity.issuer.is_empty() || identity.subject.is_empty() {
+            return Err(invalid(format!(
+                "an identity in the rule for {} needs issuer and subject",
+                spec.pattern
+            )));
+        }
+    }
+    Ok(Rule {
+        pattern: spec.pattern,
+        keys,
+        identities: spec.identities,
+        attestations: spec.attestations,
+    })
 }
 
 enum Content {

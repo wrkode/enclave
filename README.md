@@ -328,11 +328,11 @@ lists. `sync` looks again for an image it already has, so an image signed after 
 gets its signature on the next `sync`.
 
 A chart from a registry (`oci://...`) gets the same treatment: `add chart` and `sync` store
-its referrers, and `sync` looks again for a chart it already has. They are filed with the
-chart and served under the chart's name, so `cosign verify` works against
-`<host>:5000/<chart>:<version>` as against the original repository. A chart from a classic
-repository has no referrers: enclave builds its OCI manifest itself, so nothing upstream
-names that digest.
+its signature under the `.sig` tag and its referrers, and `sync` looks again for a chart it
+already has. They are filed with the chart and served under the chart's name, so `cosign
+verify` works against `<host>:5000/<chart>:<version>` as against the original repository. A
+chart from a classic repository has neither: enclave builds its OCI manifest itself, so
+nothing upstream names that digest.
 
 They travel with the image or chart: `save` and `load` carry them, `verify` checks them,
 `remove` takes them away with it, and `copy` pushes them, maintaining the fallback tag on a
@@ -352,7 +352,8 @@ log options the signature was made with).
 ## Verifying signatures
 
 By default enclave carries signatures without judging them. A site that wants it to refuse
-what is not signed gives it a verification policy, with `--policy <file>` or `ENCLAVE_POLICY`:
+images and charts that are not signed gives it a verification policy, with `--policy <file>`
+or `ENCLAVE_POLICY`:
 
 ```yaml
 apiVersion: enclave.wrkode.dev/v1alpha1
@@ -370,23 +371,34 @@ spec:
         - issuer: https://token.actions.githubusercontent.com
           subject: "https://github.com/wrkode/enclave/.github/workflows/image.yml@refs/tags/v*"
       attestations: ["https://slsa.dev/provenance/v1"]   # also accept these attestations
-  unmatched: refuse                     # images no rule matches; or allow. Default: refuse
+  charts:                               # optional; without it, charts are not checked
+    - match: "podinfo"                  # the chart's name; * is any text
+      identities:
+        - issuer: https://token.actions.githubusercontent.com
+          subject: "https://github.com/stefanprodan/podinfo/*"
+  unmatched: refuse                     # what no rule matches; or allow. Default: refuse
   # trustedRoot: sigstore/trusted_root.json   # default: Sigstore's public root, built in
 ```
 
-The first rule whose `match` fits the image decides, and one signature that satisfies it is
-enough. Key files and the trusted root are read relative to the policy.
+Rules under `images` are matched against an image's registry and repository, rules under
+`charts` against a chart's name. The first rule whose `match` fits decides, and one signature
+that satisfies it is enough. A policy without `charts` leaves charts unchecked, whatever
+`unmatched` says. Key files and the trusted root are read relative to the policy.
 
-- `add image`, the images `add chart --add-images` finds, and `sync` check each image before
-  it is recorded. One that fails is not added, and `sync` reports it as failed. An image
-  already stored is checked too, against the signatures stored with it, so a second `sync`
-  works without network; if it fails, it is reported and stays stored.
-- `load` refuses the whole archive if any image in it fails, and records nothing.
-- `verify --policy <file>` checks every stored image, in addition to the blobs.
+- `add image`, `add chart`, the images `add chart --add-images` finds, and `sync` check each
+  image and chart before it is recorded. One that fails is not added, and `sync` reports it
+  as failed. One already stored is checked too, against the signatures stored with it, so a
+  second `sync` works without network; if it fails, it is reported and stays stored.
+- A chart from a classic repository has no signatures, so a rule that matches it refuses it,
+  before anything is downloaded. It passes only when no rule matches it and `unmatched` is
+  `allow`.
+- `load` refuses the whole archive if any image or chart in it fails, and records nothing.
+- `verify --policy <file>` checks every stored image and chart, in addition to the blobs.
 
 A signature counts when it is one of these:
 
-- A cosign signature under the `.sig` tag, made with a key or keyless.
+- A cosign signature under the `.sig` tag, made with a key or keyless, which is what cosign 2
+  writes.
 - A Sigstore bundle stored as a referrer, which is what cosign 3 writes, made with a key or
   keyless. A bundle holding an attestation counts only when the rule lists its predicate
   type under `attestations`.
@@ -474,7 +486,8 @@ repository signed by a private authority, add that authority to the system store
   one, signatures logged by a transparency log that relies on a timestamp authority instead
   of a signed entry timestamp (Rekor v2) are not accepted yet, and certificates are not
   checked for revocation. A signature made with a key is checked against the key alone; a
-  transparency log entry next to it is neither required nor checked. Charts are not verified.
+  transparency log entry next to it is neither required nor checked. Helm provenance files
+  (`.prov`) are not fetched or checked.
 - An image refused by a policy leaves its downloaded blobs in the store, unreferenced, until
   `remove` or `sync --prune` next collects garbage.
 - Referrers are looked up one level deep, for the image and its kept platform manifests, or
@@ -482,7 +495,7 @@ repository signed by a private authority, add that authority to the system store
   Referrers of referrers are not followed, and a referrer that is an index may list manifests
   but not further indexes. The images a chart deploys are looked at again only by `add
   chart`, not by a `sync` that finds the chart already stored. The older `.sig` tag is looked
-  up for an image's top-level digest only, and not for charts.
+  up for an image's top-level digest and for a chart from a registry only.
 - An image added with `--platform` keeps its original index, so its digest and signature stay
   valid. Only the image manifests and layers of the other platforms are left out; index
   entries that name no platform, such as build attestations, are all kept because container

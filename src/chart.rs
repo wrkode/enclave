@@ -5,22 +5,24 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 
 use crate::digest::Digest;
 use crate::error::{redact_url, Error, Result};
-use crate::image::{add_image, ImageOptions};
+use crate::image::{add_image, signature_tag, store_signature_as, ImageOptions};
 use crate::oci::{
     Descriptor, Document, Manifest, ANN_CHART_NAME, ANN_CHART_VERSION, ANN_TITLE, ANN_VERSION,
     MEDIA_HELM_CHART, MEDIA_HELM_CONFIG, MEDIA_OCI_MANIFEST,
 };
 use crate::reference::{is_valid_component, is_valid_tag, Reference};
-use crate::referrers::{fetch_referrers, Fetched};
+use crate::referrers::fetch_referrers;
 use crate::registry_client::{RegistryClient, Remote};
 use crate::report::{Labelled, Reporter};
 use crate::store::{make_entry, Entry, Kind, Store};
+use crate::verify::Policy;
 
 const OCI_SCHEME: &str = "oci://";
 const IMAGES_ANNOTATION: &str = "helm.sh/images";
@@ -35,6 +37,9 @@ pub struct ChartOptions {
     pub version: Option<String>,
     /// Look for signatures and other referrers of a chart from an OCI repository.
     pub referrers: bool,
+    /// When set and it has rules for charts, a chart is recorded only if its signatures
+    /// satisfy this policy.
+    pub policy: Option<Arc<Policy>>,
     pub add_images: bool,
     /// How the images found by `add_images` are fetched.
     pub image: ImageOptions,
@@ -50,6 +55,7 @@ impl ChartOptions {
             repo: repo.to_string(),
             version: None,
             referrers: true,
+            policy: None,
             add_images: false,
             image: ImageOptions {
                 skip_if_present: true,
@@ -68,9 +74,14 @@ pub struct ChartOutcome {
     pub name: String,
     pub digest: Digest,
     pub already_present: bool,
+    /// Whether a cosign signature under the chart's `.sig` tag was stored. For a chart that
+    /// was already present, only one the store did not hold before.
+    pub signature: bool,
     /// How many referrers of the chart were stored. For a chart that was already present,
     /// only those the store did not hold before.
     pub referrers: usize,
+    /// How the chart satisfied the verification policy, when it has rules for charts.
+    pub verified: Option<String>,
     pub images: Vec<String>,
     pub image_failures: Vec<(String, String)>,
 }
@@ -261,21 +272,47 @@ pub async fn add_chart(
     };
     let already_present = stored.is_some();
     let remote = oci_remote(name, options)?;
-    let (entry, referrers) = match (stored, &remote) {
+    let policy = options.policy.as_deref().filter(|p| p.covers_charts());
+    if policy.is_some() && remote.is_some() && !options.referrers {
+        return Err(Error::Other(
+            "a verification policy for charts needs the chart's signatures, so they cannot be skipped"
+                .to_string(),
+        ));
+    }
+    let mut verified = None;
+    let (entry, about) = match (stored, &remote) {
         (Some(entry), Some(remote)) if options.referrers => {
-            let fetched = chart_referrers(store, client, remote, &entry, out).await;
-            store.put_entries(fetched.entries)?;
-            if fetched.added > 0 {
+            let about = chart_signatures(store, client, remote, &entry, out).await?;
+            store.put_entries(about.entries.clone())?;
+            if about.new_signature {
+                out.info(&format!("{}: new signature stored", entry.name));
+            }
+            if about.added_referrers > 0 {
                 out.info(&format!(
                     "{}: {} new referrer(s) stored",
-                    entry.name, fetched.added
+                    entry.name, about.added_referrers
                 ));
             }
-            (entry, fetched.added)
+            (entry, about)
         }
-        (Some(entry), _) => (entry, 0),
-        (None, Some(remote)) => fetch_oci(store, client, remote, options, out).await?,
-        (None, None) => (fetch_classic(store, client, name, options).await?, 0),
+        (Some(entry), _) => (entry, AboutChart::default()),
+        (None, Some(remote)) => {
+            let (entry, about, passed) =
+                fetch_oci(store, client, remote, options, policy, out).await?;
+            verified = passed;
+            (entry, about)
+        }
+        (None, None) => {
+            // A chart from a classic repository has no signatures, so the policy decides on
+            // its name before anything is fetched.
+            if let Some(policy) = policy {
+                verified = policy.check_unsigned_chart(name)?;
+            }
+            (
+                fetch_classic(store, client, name, options).await?,
+                AboutChart::default(),
+            )
+        }
     };
     if !already_present {
         out.info(&format!(
@@ -285,13 +322,31 @@ pub async fn add_chart(
         // A version published again under the same tag leaves the referrers of the chart
         // it replaced without a subject.
         store.prune_orphans()?;
+    } else if let Some(policy) = policy {
+        // A chart stored before the policy applied is held to it too; it stays stored, and
+        // the failure is reported.
+        let entries = store.entries()?;
+        verified = policy.check_chart(store, &entry.name, &entry.descriptor.digest, &entries)?;
+    }
+    if let Some(passed) = &verified {
+        out.info(&format!("{}: verified: {}", entry.name, passed.0));
     }
 
     let mut outcome = ChartOutcome {
         name: entry.name.clone(),
         digest: entry.descriptor.digest.clone(),
         already_present,
-        referrers,
+        signature: if already_present {
+            about.new_signature
+        } else {
+            about.signature
+        },
+        referrers: if already_present {
+            about.added_referrers
+        } else {
+            about.referrers
+        },
+        verified: verified.map(|v| v.0),
         images: Vec::new(),
         image_failures: Vec::new(),
     };
@@ -428,35 +483,84 @@ fn oci_remote(name: &str, options: &ChartOptions) -> Result<Option<Remote>> {
     Ok(Some(Remote::new(&reference, options.plain_http)))
 }
 
-// The referrers of a stored chart, filed with the chart so that they are served, copied and
-// removed with it.
-async fn chart_referrers(
+// What was found about a chart from a registry.
+#[derive(Default)]
+struct AboutChart {
+    /// The signature under the `.sig` tag and the referrers, ready to be recorded.
+    entries: Vec<Entry>,
+    /// Whether there is a signature under the `.sig` tag.
+    signature: bool,
+    /// Whether that signature is one the store did not hold before.
+    new_signature: bool,
+    referrers: usize,
+    /// Referrers the store did not hold before.
+    added_referrers: usize,
+}
+
+// The cosign signature under the chart's `.sig` tag and the chart's referrers, filed with
+// the chart so that they are served, copied and removed with it. A registry that cannot be
+// reached is reported once, and nothing is found.
+async fn chart_signatures(
     store: &Store,
     client: &RegistryClient,
     remote: &Remote,
     chart: &Entry,
     out: &dyn Reporter,
-) -> Fetched {
+) -> Result<AboutChart> {
     let labelled = Labelled::new(&chart.name, out);
-    let subject = std::slice::from_ref(&chart.descriptor.digest);
-    let mut fetched = fetch_referrers(store, client, remote, subject, &labelled).await;
+    let out = &labelled;
+    let subject = &chart.descriptor.digest;
     let name = chart.chart().unwrap_or_default();
-    for entry in &mut fetched.entries {
+    let mut about = AboutChart::default();
+
+    // The first request tells whether the registry can be reached at all; when it cannot,
+    // the referrers are not asked about either.
+    let tag = signature_tag(subject);
+    let found = match client.manifest(remote, &tag).await {
+        Ok(found) => found,
+        Err(e) => {
+            out.warn(&format!(
+                "could not look for new signatures or referrers: {e}"
+            ));
+            return Ok(about);
+        }
+    };
+    if let Some(fetched) = found {
+        let entry_name = format!("{name}:{tag}");
+        let before = store.find(&entry_name)?.map(|e| e.descriptor.digest);
+        match store_signature_as(store, client, remote, subject, &fetched, &entry_name, out).await {
+            Ok(entry) => {
+                about.signature = true;
+                about.new_signature = before.as_ref() != Some(&entry.descriptor.digest);
+                about.entries.push(entry);
+            }
+            Err(e) => out.warn(&format!("could not store the signature of {subject}: {e}")),
+        }
+    }
+
+    let fetched = fetch_referrers(store, client, remote, std::slice::from_ref(subject), out).await;
+    about.referrers = fetched.entries.len();
+    about.added_referrers = fetched.added;
+    about.entries.extend(fetched.entries);
+    for entry in &mut about.entries {
         entry
             .descriptor
             .annotations
             .insert(ANN_CHART_NAME.to_string(), name.to_string());
     }
-    fetched
+    Ok(about)
 }
 
+// Fetches a chart from a registry with its signatures and referrers, and records them together,
+// only if the policy, when there is one, is satisfied.
 async fn fetch_oci(
     store: &Store,
     client: &RegistryClient,
     remote: &Remote,
     options: &ChartOptions,
+    policy: Option<&Policy>,
     out: &dyn Reporter,
-) -> Result<(Entry, usize)> {
+) -> Result<(Entry, AboutChart, Option<crate::verify::Verified>)> {
     let shown = format!("{}/{}", remote.registry, remote.repository);
 
     let version = match &options.version {
@@ -503,18 +607,30 @@ async fn fetch_oci(
     let metadata = read_metadata(store.open_blob(&chart_layer.digest)?)?;
     check_names(&metadata)?;
     let entry = chart_entry(&metadata, fetched.descriptor())?;
-    let mut entries = vec![entry.clone()];
-    let mut referrers = 0;
-    if options.referrers {
-        let fetched = chart_referrers(store, client, remote, &entry, out).await;
-        referrers = fetched.entries.len();
-        entries.extend(fetched.entries);
-        if referrers > 0 {
-            out.info(&format!("{}: {referrers} referrer(s) stored", entry.name));
-        }
+    let about = if options.referrers {
+        chart_signatures(store, client, remote, &entry, out).await?
+    } else {
+        AboutChart::default()
+    };
+    if about.signature {
+        out.info(&format!("{}: signature stored", entry.name));
     }
+    if about.referrers > 0 {
+        out.info(&format!(
+            "{}: {} referrer(s) stored",
+            entry.name, about.referrers
+        ));
+    }
+    let mut verified = None;
+    if let Some(policy) = policy {
+        let mut known = store.entries()?;
+        known.extend(about.entries.iter().cloned());
+        verified = policy.check_chart(store, &entry.name, &entry.descriptor.digest, &known)?;
+    }
+    let mut entries = vec![entry.clone()];
+    entries.extend(about.entries.iter().cloned());
     store.put_entries(entries)?;
-    Ok((entry, referrers))
+    Ok((entry, about, verified))
 }
 
 /// Collects every `image:` value in rendered manifests or in a `helm.sh/images` annotation.

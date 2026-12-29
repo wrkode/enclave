@@ -182,7 +182,7 @@ impl SyncReport {
 /// Brings the store up to what the manifest lists. Items already stored are not fetched again,
 /// and one failing item does not stop the others. Up to as many items as the client downloads
 /// blobs at once are added together; the report lists them in the manifest's order. With a
-/// policy, an image whose signatures do not satisfy it is reported as failed.
+/// policy, an image or chart whose signatures do not satisfy it is reported as failed.
 pub async fn sync(
     store: &Store,
     client: &RegistryClient,
@@ -233,6 +233,7 @@ pub async fn sync(
         options.image.signatures = chart.signatures;
         options.image.plain_http = chart.plain_http;
         options.image.policy = policy.clone();
+        options.policy = policy.clone();
         items.push(Box::pin(async move {
             let mut report = SyncReport::default();
             match add_chart(store, client, &chart.name, &options, out).await {
