@@ -6,6 +6,8 @@ when it does.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-29
+
 ### Added
 
 - Referrers that are an image index, such as one artifact per platform attached under a
@@ -17,6 +19,11 @@ when it does.
   and are removed with the chart. `--no-signatures` on `add chart`, or the new `signatures:
   false` on a chart in a content manifest, skips them and the signatures of the images the
   chart deploys.
+
+### Changed
+
+- A `sync` without network now gives one warning for each stored chart from a registry, as
+  well as for each image, since both are asked about new referrers.
 
 ## [0.9.0] - 2026-12-29
 
@@ -161,7 +168,8 @@ The first published release.
 - Static Linux binaries for amd64 and arm64 with a `SHA256SUMS` file, and a multi-architecture
   image, `ghcr.io/wrkode/enclave`.
 
-[Unreleased]: https://github.com/wrkode/enclave/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/wrkode/enclave/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/wrkode/enclave/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/wrkode/enclave/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/wrkode/enclave/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/wrkode/enclave/compare/v0.6.0...v0.7.0
