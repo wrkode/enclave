@@ -467,7 +467,8 @@ spec:
     let after_first = entry_digests(&target);
 
     // With both servers gone, a second run can only succeed by not fetching anything. Looking
-    // for new signatures of the image fails, and is reported once without failing the image.
+    // for new signatures and referrers fails, and is reported once for the image and once for
+    // the chart, without failing either.
     drop(registry);
     drop(files);
     let recorder = Recorder::default();
@@ -491,9 +492,18 @@ spec:
         .filter(|line| line.starts_with("warning:"))
         .cloned()
         .collect();
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    // Items run together, so the two warnings may come in either order.
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
     assert!(
-        warnings[0].contains("could not look for new signatures or referrers"),
+        warnings
+            .iter()
+            .any(|w| w.contains("could not look for new signatures or referrers")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.starts_with("warning: demo:1.2.3: could not list the referrers of")),
         "{warnings:?}"
     );
     assert!(second.added.is_empty(), "{:?}", second.added);

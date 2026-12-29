@@ -132,10 +132,6 @@ async fn push_entry(
             )
             .await?;
         }
-        client
-            .push_manifest(remote, identifier, &entry.descriptor.media_type, &top)
-            .await?;
-        return Ok(());
     }
     let acknowledged = push_manifest(
         store,

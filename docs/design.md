@@ -60,7 +60,8 @@ an atomic rename, so they always see a whole `index.json`.
 ### Removal
 
 `remove` and `sync --prune` first take entries out of `index.json`, then the signatures and
-referrers whose subject no image of the same repository still holds, and then collect
+referrers whose subject no image of the same repository, or the chart they are filed with,
+still holds, and then collect
 garbage: every blob that no remaining entry reaches is deleted. `sync --prune` keeps exactly
 the images, charts and files the manifest lists, and removes nothing when any item failed to
 sync, so a partial fetch never deletes content that is still wanted.
@@ -80,7 +81,7 @@ and, depending on the kind:
 | --- | --- |
 | `dev.wrkode.enclave.platforms` | The platform filter an image was added with, comma-separated. Absent when every platform is kept. |
 | `dev.wrkode.enclave.subject` | On a signature or referrer, the digest of the manifest it is about. |
-| `dev.wrkode.enclave.chart.name`, `dev.wrkode.enclave.chart.version` | On a chart, its name and its version as written in `Chart.yaml`. |
+| `dev.wrkode.enclave.chart.name`, `dev.wrkode.enclave.chart.version` | On a chart, its name and its version as written in `Chart.yaml`. On a referrer of a chart, the chart's name alone. |
 
 Entries written by other tools have no kind annotation and are treated as images.
 
@@ -90,7 +91,7 @@ Entries written by other tools have no kind annotation and are treated as images
 | --- | --- | --- |
 | image | The fully qualified reference | `docker.io/library/busybox:1.36`, `ghcr.io/org/app@sha256:...` |
 | signature | The image repository with the signature tag | `registry.k8s.io/pause:sha256-<hex>.sig` |
-| referrer | The image repository with the referrer's own digest | `ghcr.io/org/app@sha256:...` |
+| referrer | The repository it was fetched from, with the referrer's own digest | `ghcr.io/org/app@sha256:...` |
 | chart | `<chart>:<version>` with `+` written as `_` | `podinfo:6.9.4`, `demo:1.2.3_build.5` |
 | file | A single flat file name | `rootfs.squashfs` |
 
@@ -167,8 +168,19 @@ are not asked about.
 Each listed manifest is fetched by digest, and stored only if it names that subject itself:
 a listing is a claim, the manifest is the fact. It becomes an entry of kind `referrer`, named
 by its repository and digest, with the subject recorded in an annotation. Its config and
-layers are stored like any other blobs. Lookup goes one level deep: referrers of referrers
-are not followed, and a referrer that is itself an index is skipped with a warning.
+layers are stored like any other blobs. A referrer may also be an image index that names the
+subject, such as one artifact per platform attached at once; the manifests it lists are
+fetched and stored with their blobs before it, and like an image index it may not list
+further indexes. Lookup goes one level deep: referrers of referrers are not followed.
+
+**Charts.** A chart pulled from a registry keeps its manifest byte for byte, so it has the
+digest it has upstream and its referrers still name it. They are looked up in the chart's
+repository the same way, when the chart is added and when `sync` finds it already stored, and
+filed with the chart: the entry carries the chart's name in `dev.wrkode.enclave.chart.name`,
+which makes the registry serve it, and `copy` push it, under the chart's name rather than the
+repository it came from. A chart from a classic repository gets a manifest built by enclave,
+which nothing upstream refers to, so it is not asked about. The older signature tag is not
+looked up for charts.
 
 **The older signature tag.** Signatures made before referrers existed are plain artifacts
 under the tag `sha256-<hex of the image digest>.sig`, with no `subject`. That tag is still
@@ -176,7 +188,8 @@ looked up, for the image's top-level digest, and stored as an entry of kind `sig
 served under the same tag.
 
 For both, nothing found is normal and silent, and a failure to fetch is a warning that does
-not fail the image. `--no-signatures`, or `signatures: false` in a manifest, skips both.
+not fail the image or chart. `--no-signatures`, or `signatures: false` in a manifest, skips
+both; on a chart it applies to the chart and to the images it finds.
 
 **Signed later.** A signature is often made after the image is published, so an image that
 `sync` (or `add chart` for the images it finds) finds already stored is asked about again:
@@ -189,10 +202,11 @@ succeeds.
 
 Signatures and referrers belong to their subject. They are ordinary index entries, so
 archives carry them and `verify` checks them, and they are removed when no image entry of the
-same repository holds their subject any more: when the image is removed, or when its tag is
-added again and now names another digest. With a platform filter, the referrers of the index
-and of the kept platforms are stored, and those of the platforms left out are not. `list`
-counts referrers on the image's row and gives each its own entry in `-o json`.
+same repository, or for a chart's referrers no chart of that name, holds their subject any
+more: when the image or chart is removed, or when its tag or version is added again and now
+names another digest. With a platform filter, the referrers of the index and of the kept
+platforms are stored, and those of the platforms left out are not. `list` counts referrers on
+the image's or chart's row and gives each its own entry in `-o json`.
 
 By default enclave does not verify signatures; it carries them so that the disconnected side
 can. With a verification policy it also checks them, as described next.
@@ -319,8 +333,9 @@ Errors use the specification's JSON form with `NAME_UNKNOWN`, `MANIFEST_UNKNOWN`
 A repository name maps to store entries as follows. Images, signatures and referrers are
 served under their repository path without the registry host, and also under the full name including the
 host. When a request carries the `ns` parameter that containerd sends to mirrors, and several
-registries hold the same path, the entries from that registry are used. Charts are served
-under the chart name, and files under `files/<lowercased name>` with the tag `latest`.
+registries hold the same path, the entries from that registry are used. Charts and their
+referrers are served under the chart name, and files under `files/<lowercased name>` with the
+tag `latest`.
 
 A manifest is served by digest only if it belongs to the repository in the request: the
 entry itself, or a platform manifest listed in its index and present in the store.
@@ -328,7 +343,7 @@ entry itself, or a platform manifest listed in its index and present in the stor
 Referrer listings are not stored. They are generated from the referrer entries of the
 repository on each request, ordered by digest, so the API, the fallback tag and a request for
 the listing by its own digest all return the same bytes. Each descriptor carries the
-referrer's `artifactType` (its config media type when it names none) and its manifest's
+referrer's `artifactType` (for a manifest, its config media type when it names none) and its
 annotations. The fallback tags do not appear in the tag list.
 
 A blob is served by digest to any repository name the store knows. The store is one trust

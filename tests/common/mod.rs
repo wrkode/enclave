@@ -17,7 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use enclave::credentials::Credentials;
 use enclave::digest::Digest;
 use enclave::oci::{
-    Descriptor, Document, Index, Manifest, Platform, ANN_SUBJECT, MEDIA_OCI_INDEX,
+    Descriptor, Document, Index, Manifest, Platform, ANN_CHART_NAME, ANN_SUBJECT, MEDIA_OCI_INDEX,
     MEDIA_OCI_MANIFEST,
 };
 use enclave::registry_client::RegistryClient;
@@ -252,6 +252,78 @@ pub fn put_referrer(
     descriptor
         .annotations
         .insert(ANN_SUBJECT.to_string(), subject.digest.to_string());
+    let name = format!("{repository}@{}", descriptor.digest);
+    store
+        .put_entry(&name, Kind::Referrer, descriptor.clone())
+        .unwrap();
+    descriptor
+}
+
+/// Stores a manifest for an artifact that names no subject, the way the parts of a referrer
+/// that is an index are stored, and returns its descriptor.
+pub fn put_artifact(store: &Store, artifact_type: &str, payload: &[u8]) -> Descriptor {
+    let manifest = Manifest {
+        schema_version: 2,
+        media_type: Some(MEDIA_OCI_MANIFEST.to_string()),
+        artifact_type: Some(artifact_type.to_string()),
+        config: blob(store, b"{}", "application/vnd.oci.empty.v1+json"),
+        layers: vec![blob(store, payload, artifact_type)],
+        subject: None,
+        annotations: BTreeMap::new(),
+    };
+    blob(
+        store,
+        &serde_json::to_vec(&manifest).unwrap(),
+        MEDIA_OCI_MANIFEST,
+    )
+}
+
+/// Stores a referrer of `subject` that is an index listing `children`, and returns its
+/// descriptor.
+pub fn put_index_referrer(
+    store: &Store,
+    repository: &str,
+    subject: &Descriptor,
+    artifact_type: &str,
+    children: Vec<Descriptor>,
+) -> Descriptor {
+    let index = Index {
+        artifact_type: Some(artifact_type.to_string()),
+        manifests: children,
+        subject: Some(Descriptor::new(
+            &subject.media_type,
+            subject.digest.clone(),
+            subject.size,
+        )),
+        annotations: BTreeMap::from([("org.example.kind".to_string(), "per-platform".to_string())]),
+        ..Index::empty()
+    };
+    let mut descriptor = blob(store, &serde_json::to_vec(&index).unwrap(), MEDIA_OCI_INDEX);
+    descriptor.artifact_type = Some(artifact_type.to_string());
+    descriptor
+        .annotations
+        .insert(ANN_SUBJECT.to_string(), subject.digest.to_string());
+    let name = format!("{repository}@{}", descriptor.digest);
+    store
+        .put_entry(&name, Kind::Referrer, descriptor.clone())
+        .unwrap();
+    descriptor
+}
+
+/// Stores a referrer of a stored chart, filed with the chart the way enclave files the
+/// referrers it fetches for one, and returns its descriptor.
+pub fn put_chart_referrer(
+    store: &Store,
+    repository: &str,
+    chart: &enclave::store::Entry,
+    artifact_type: &str,
+    payload: &[u8],
+) -> Descriptor {
+    let mut descriptor = put_referrer(store, repository, &chart.descriptor, artifact_type, payload);
+    descriptor.annotations.insert(
+        ANN_CHART_NAME.to_string(),
+        chart.chart().unwrap().to_string(),
+    );
     let name = format!("{repository}@{}", descriptor.digest);
     store
         .put_entry(&name, Kind::Referrer, descriptor.clone())

@@ -196,10 +196,10 @@ four blobs are downloaded at once, and `sync` adds up to four items at once; `--
 | Command | What it does |
 | --- | --- |
 | `enclave add image <ref> [--platform os/arch[/variant]]... [--no-signatures] [--plain-http]` | Pulls an image by tag or digest. Keeps all platforms unless `--platform` is given; `x86_64` and `aarch64` are read as `amd64` and `arm64`. Also stores what refers to the image, such as its signatures; `--no-signatures` skips that. |
-| `enclave add chart <name> --repo <url> [--version v] [--add-images] [--platform ...]` | Fetches a chart from a classic repository (`https://...`) or a registry (`oci://...`). Without `--version`, takes the highest stable release. |
+| `enclave add chart <name> --repo <url> [--version v] [--add-images] [--platform ...] [--no-signatures]` | Fetches a chart from a classic repository (`https://...`) or a registry (`oci://...`). Without `--version`, takes the highest stable release. From a registry, also stores what refers to the chart, such as its signatures; `--no-signatures` skips that, for the chart and for the images it finds. |
 | `enclave add file <path or url> [--name n]` | Stores a file under a flat name. |
 | `enclave sync -f manifest.yaml [--prune]` | Adds everything a content manifest lists. With `--prune`, then removes what it doesn't list and the blobs only that used, unless something failed to sync. |
-| `enclave list [-o json]` | Name, kind, digest, size and platforms of every item, and how many referrers an image has. |
+| `enclave list [-o json]` | Name, kind, digest, size and platforms of every item, and how many referrers an image or chart has. |
 | `enclave remove <name>` | Removes an item and deletes the blobs nothing else uses. |
 | `enclave verify` | Re-hashes every blob and checks that every reference resolves. Exits non-zero on any problem. |
 | `enclave save -o <archive>` | Writes the whole store as one tar+zstd archive. |
@@ -270,6 +270,7 @@ spec:
       repo: oci://ghcr.io/stefanprodan/charts
       addImages: true                         # optional, default: false
       platforms: [linux/arm64]                # for the images addImages finds
+      signatures: true                        # optional, default: true; for the chart and its images
   files:
     - path: ./bin/install.sh                  # relative to the manifest
       name: install.sh                        # optional, default: last path segment
@@ -321,14 +322,22 @@ A signature, an attestation or a bill of materials is attached to an image in a 
 either as a *referrer* — an artifact that names the image as its subject, which is what
 cosign 3 writes — or, the older way, under the tag `sha256-<digest>.sig`. `enclave add image`
 fetches both kinds for the image and for each platform it keeps, whether the source registry
-has the referrers API or only the fallback tag `sha256-<digest>`. `sync` looks again for an
-image it already has, so an image signed after it was added gets its signature on the next
-`sync`.
+has the referrers API or only the fallback tag `sha256-<digest>`. A referrer that is an image
+index, such as one artifact per platform under a single subject, comes with the manifests it
+lists. `sync` looks again for an image it already has, so an image signed after it was added
+gets its signature on the next `sync`.
 
-They travel with the image: `save` and `load` carry them, `verify` checks them, `remove`
-takes them away with the image, and `copy` pushes them, maintaining the fallback tag on a
-destination without the API. `list` shows the count on the image's row; `list -o json` has an
-entry for each, with its `subject` and `artifactType`.
+A chart from a registry (`oci://...`) gets the same treatment: `add chart` and `sync` store
+its referrers, and `sync` looks again for a chart it already has. They are filed with the
+chart and served under the chart's name, so `cosign verify` works against
+`<host>:5000/<chart>:<version>` as against the original repository. A chart from a classic
+repository has no referrers: enclave builds its OCI manifest itself, so nothing upstream
+names that digest.
+
+They travel with the image or chart: `save` and `load` carry them, `verify` checks them,
+`remove` takes them away with it, and `copy` pushes them, maintaining the fallback tag on a
+destination without the API. `list` shows the count on the image's or chart's row; `list -o
+json` has an entry for each, with its `subject` and `artifactType`.
 
 `serve registry` answers the referrers API and the fallback tag, so a signature is verified
 against the mirror exactly as against the original registry:
@@ -468,11 +477,12 @@ repository signed by a private authority, add that authority to the system store
   transparency log entry next to it is neither required nor checked. Charts are not verified.
 - An image refused by a policy leaves its downloaded blobs in the store, unreferenced, until
   `remove` or `sync --prune` next collects garbage.
-- Referrers are looked up one level deep, for the image and its kept platform manifests, when
-  an image is added and each time `sync` finds it already stored. The images a chart deploys
-  are looked at again only by `add chart`, not by a `sync` that finds the chart already
-  stored. Referrers that are themselves an index, and referrers of charts, are not fetched. The older `.sig` tag is looked up for the image's
-  top-level digest only.
+- Referrers are looked up one level deep, for the image and its kept platform manifests, or
+  for a chart from a registry, when it is added and each time `sync` finds it already stored.
+  Referrers of referrers are not followed, and a referrer that is an index may list manifests
+  but not further indexes. The images a chart deploys are looked at again only by `add
+  chart`, not by a `sync` that finds the chart already stored. The older `.sig` tag is looked
+  up for an image's top-level digest only, and not for charts.
 - An image added with `--platform` keeps its original index, so its digest and signature stay
   valid. Only the image manifests and layers of the other platforms are left out; index
   entries that name no platform, such as build attestations, are all kept because container

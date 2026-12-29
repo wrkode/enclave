@@ -12,6 +12,7 @@ use enclave::copy::{copy, CopyOptions};
 use enclave::digest::Digest;
 use enclave::image::{add_image, ImageOptions};
 use enclave::manifest::{sync, ContentManifest};
+use enclave::oci::Descriptor;
 use enclave::oci::{Platform, MEDIA_OCI_INDEX};
 use enclave::reference::Reference;
 use enclave::referrers::fallback_tag;
@@ -731,4 +732,143 @@ async fn the_fallback_tag_serves_the_same_listing_by_tag_and_by_digest() {
     )
     .unwrap();
     assert_eq!(tags["tags"], serde_json::json!(["1.0"]));
+}
+
+// An image with one referrer that is an index of two artifacts, as a tool that attaches one
+// bill of materials per platform in a single referrer publishes it.
+fn index_referrer_source(
+    dir: &Path,
+    seed: u64,
+) -> (Store, ImageFixture, Descriptor, Vec<Descriptor>) {
+    let store = new_store(dir, "source");
+    let image = put_image(&store, IMAGE, seed);
+    let parts = vec![
+        put_artifact(&store, SBOM_TYPE, b"bill of materials for amd64"),
+        put_artifact(&store, SBOM_TYPE, b"bill of materials for arm64"),
+    ];
+    let referrer = put_index_referrer(&store, REPOSITORY, &image.index, SBOM_TYPE, parts.clone());
+    (store, image, referrer, parts)
+}
+
+#[tokio::test]
+async fn a_referrer_that_is_an_index_comes_with_its_manifests() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, image, referrer, parts) = index_referrer_source(dir.path(), 91);
+    let server = start(serve::registry::router(source.clone())).await;
+
+    let pulled = new_store(dir.path(), "pulled");
+    let first = add_image(
+        &pulled,
+        &client(),
+        &reference(&server, "team/demo:1.0"),
+        &plain_http(),
+        &Silent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.referrers, 1);
+    assert_eq!(blob_names(&pulled), blob_names(&source));
+    assert_verified(&pulled);
+    let listing = pulled.list().unwrap();
+    let row = listing
+        .iter()
+        .find(|l| l.digest == referrer.digest)
+        .unwrap();
+    assert_eq!(row.kind, Kind::Referrer);
+    assert_eq!(row.artifact_type.as_deref(), Some(SBOM_TYPE));
+    let image_row = listing.iter().find(|l| l.kind == Kind::Image).unwrap();
+    assert_eq!(image_row.referrers, Some(1));
+
+    // Served again: listed as an index with its type, and each of its manifests is there.
+    let served = start(serve::registry::router(pulled.clone())).await;
+    let http = reqwest::Client::new();
+    let listed = http
+        .get(served.url(&format!("/v2/team/demo/referrers/{}", image.index.digest)))
+        .send()
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&listed.bytes().await.unwrap()).unwrap();
+    let only = &body["manifests"][0];
+    assert_eq!(only["digest"], referrer.digest.as_str());
+    assert_eq!(only["mediaType"], MEDIA_OCI_INDEX);
+    assert_eq!(only["artifactType"], SBOM_TYPE);
+    assert_eq!(only["annotations"]["org.example.kind"], "per-platform");
+    assert_eq!(body["manifests"].as_array().unwrap().len(), 1);
+    for part in &parts {
+        let response = http
+            .get(served.url(&format!("/v2/team/demo/manifests/{}", part.digest)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+    }
+
+    // Copied to a registry without the referrers API, the index is listed under the
+    // fallback tag, and can be pulled back from there.
+    let registry = Arc::new(PushRegistry::default());
+    let target = start(push_router(registry.clone())).await;
+    let report = copy_to(&pulled, &target).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    {
+        let manifests = registry.manifests.lock().unwrap();
+        let key = ("team/demo".to_string(), fallback_tag(&image.index.digest));
+        let (_, bytes) = manifests.get(&key).expect("the fallback tag exists");
+        let index: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(index["manifests"][0]["digest"], referrer.digest.as_str());
+        assert_eq!(index["manifests"][0]["artifactType"], SBOM_TYPE);
+    }
+    let again = new_store(dir.path(), "again");
+    let outcome = add_image(
+        &again,
+        &client(),
+        &reference(&target, "team/demo:1.0"),
+        &plain_http(),
+        &Silent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.referrers, 1);
+    assert_eq!(blob_names(&again), blob_names(&source));
+
+    // Removing the image takes the index and its manifests with it.
+    pulled.remove(&first.name).unwrap();
+    assert!(referrer_digests(&pulled).is_empty());
+    assert!(blob_names(&pulled).is_empty(), "{:?}", blob_names(&pulled));
+}
+
+#[tokio::test]
+async fn a_referrer_index_that_lists_an_index_is_not_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = new_store(dir.path(), "source");
+    let image = put_image(&source, IMAGE, 92);
+    let nested = put_index_referrer(
+        &source,
+        REPOSITORY,
+        &image.amd64,
+        SBOM_TYPE,
+        vec![image.index.clone()],
+    );
+    let server = start(serve::registry::router(source.clone())).await;
+
+    let pulled = new_store(dir.path(), "pulled");
+    let recorder = Recorder::default();
+    let outcome = add_image(
+        &pulled,
+        &client(),
+        &reference(&server, "team/demo:1.0"),
+        &plain_http(),
+        &recorder,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.referrers, 0);
+    assert!(referrer_digests(&pulled).is_empty());
+    assert!(!pulled.has_blob(&nested.digest));
+    let text = recorder.text();
+    assert!(
+        text.contains(&format!("could not store referrer {}", nested.digest)),
+        "{text}"
+    );
+    assert!(text.contains("where a manifest is expected"), "{text}");
+    assert_verified(&pulled);
 }

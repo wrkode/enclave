@@ -17,9 +17,10 @@ use crate::oci::{
     MEDIA_HELM_CHART, MEDIA_HELM_CONFIG, MEDIA_OCI_MANIFEST,
 };
 use crate::reference::{is_valid_component, is_valid_tag, Reference};
+use crate::referrers::{fetch_referrers, Fetched};
 use crate::registry_client::{RegistryClient, Remote};
-use crate::report::Reporter;
-use crate::store::{Entry, Kind, Store};
+use crate::report::{Labelled, Reporter};
+use crate::store::{make_entry, Entry, Kind, Store};
 
 const OCI_SCHEME: &str = "oci://";
 const IMAGES_ANNOTATION: &str = "helm.sh/images";
@@ -32,6 +33,8 @@ pub struct ChartOptions {
     /// A classic repository URL, or `oci://host/path` for a registry.
     pub repo: String,
     pub version: Option<String>,
+    /// Look for signatures and other referrers of a chart from an OCI repository.
+    pub referrers: bool,
     pub add_images: bool,
     /// How the images found by `add_images` are fetched.
     pub image: ImageOptions,
@@ -46,6 +49,7 @@ impl ChartOptions {
         ChartOptions {
             repo: repo.to_string(),
             version: None,
+            referrers: true,
             add_images: false,
             image: ImageOptions {
                 skip_if_present: true,
@@ -64,6 +68,9 @@ pub struct ChartOutcome {
     pub name: String,
     pub digest: Digest,
     pub already_present: bool,
+    /// How many referrers of the chart were stored. For a chart that was already present,
+    /// only those the store did not hold before.
+    pub referrers: usize,
     pub images: Vec<String>,
     pub image_failures: Vec<(String, String)>,
 }
@@ -145,14 +152,14 @@ fn check_names(metadata: &ChartMetadata) -> Result<()> {
     Ok(())
 }
 
-fn record(store: &Store, metadata: &ChartMetadata, mut descriptor: Descriptor) -> Result<Entry> {
+fn chart_entry(metadata: &ChartMetadata, mut descriptor: Descriptor) -> Result<Entry> {
     descriptor
         .annotations
         .insert(ANN_CHART_NAME.to_string(), metadata.name.clone());
     descriptor
         .annotations
         .insert(ANN_CHART_VERSION.to_string(), metadata.version.clone());
-    store.put_entry(
+    make_entry(
         &entry_name(&metadata.name, &metadata.version),
         Kind::Chart,
         descriptor,
@@ -181,11 +188,11 @@ pub fn store_archive(store: &Store, archive: &Digest, size: u64) -> Result<(Entr
     };
     let bytes = serde_json::to_vec(&manifest).map_err(|e| Error::json("chart manifest", e))?;
     let (digest, manifest_size) = store.put_bytes(&bytes, None)?;
-    let entry = record(
-        store,
+    let entry = chart_entry(
         &metadata,
         Descriptor::new(MEDIA_OCI_MANIFEST, digest, manifest_size),
     )?;
+    store.put_entries(vec![entry.clone()])?;
     Ok((entry, metadata))
 }
 
@@ -253,24 +260,38 @@ pub async fn add_chart(
         _ => None,
     };
     let already_present = stored.is_some();
-    let entry = match stored {
-        Some(entry) => entry,
-        None if options.repo.starts_with(OCI_SCHEME) => {
-            fetch_oci(store, client, name, options).await?
+    let remote = oci_remote(name, options)?;
+    let (entry, referrers) = match (stored, &remote) {
+        (Some(entry), Some(remote)) if options.referrers => {
+            let fetched = chart_referrers(store, client, remote, &entry, out).await;
+            store.put_entries(fetched.entries)?;
+            if fetched.added > 0 {
+                out.info(&format!(
+                    "{}: {} new referrer(s) stored",
+                    entry.name, fetched.added
+                ));
+            }
+            (entry, fetched.added)
         }
-        None => fetch_classic(store, client, name, options).await?,
+        (Some(entry), _) => (entry, 0),
+        (None, Some(remote)) => fetch_oci(store, client, remote, options, out).await?,
+        (None, None) => (fetch_classic(store, client, name, options).await?, 0),
     };
     if !already_present {
         out.info(&format!(
             "{}: stored as {}",
             entry.name, entry.descriptor.digest
         ));
+        // A version published again under the same tag leaves the referrers of the chart
+        // it replaced without a subject.
+        store.prune_orphans()?;
     }
 
     let mut outcome = ChartOutcome {
         name: entry.name.clone(),
         digest: entry.descriptor.digest.clone(),
         already_present,
+        referrers,
         images: Vec::new(),
         image_failures: Vec::new(),
     };
@@ -397,27 +418,53 @@ async fn fetch_classic(
     Ok(entry)
 }
 
+// The repository a chart is pulled from, when the repository URL is `oci://host/path`.
+fn oci_remote(name: &str, options: &ChartOptions) -> Result<Option<Remote>> {
+    let Some(location) = options.repo.strip_prefix(OCI_SCHEME) else {
+        return Ok(None);
+    };
+    let location = location.trim_end_matches('/');
+    let reference = Reference::parse(&format!("{location}/{name}"))?;
+    Ok(Some(Remote::new(&reference, options.plain_http)))
+}
+
+// The referrers of a stored chart, filed with the chart so that they are served, copied and
+// removed with it.
+async fn chart_referrers(
+    store: &Store,
+    client: &RegistryClient,
+    remote: &Remote,
+    chart: &Entry,
+    out: &dyn Reporter,
+) -> Fetched {
+    let labelled = Labelled::new(&chart.name, out);
+    let subject = std::slice::from_ref(&chart.descriptor.digest);
+    let mut fetched = fetch_referrers(store, client, remote, subject, &labelled).await;
+    let name = chart.chart().unwrap_or_default();
+    for entry in &mut fetched.entries {
+        entry
+            .descriptor
+            .annotations
+            .insert(ANN_CHART_NAME.to_string(), name.to_string());
+    }
+    fetched
+}
+
 async fn fetch_oci(
     store: &Store,
     client: &RegistryClient,
-    name: &str,
+    remote: &Remote,
     options: &ChartOptions,
-) -> Result<Entry> {
-    let location = options
-        .repo
-        .strip_prefix(OCI_SCHEME)
-        .unwrap_or(&options.repo)
-        .trim_end_matches('/');
-    let reference = Reference::parse(&format!("{location}/{name}"))?;
-    let remote = Remote::new(&reference, options.plain_http);
-    let shown = format!("{}/{}", reference.registry, reference.repository);
+    out: &dyn Reporter,
+) -> Result<(Entry, usize)> {
+    let shown = format!("{}/{}", remote.registry, remote.repository);
 
     let version = match &options.version {
         Some(version) => version.clone(),
         None => {
             // Tags hold `_` where the version has `+`.
             let tags: Vec<String> = client
-                .tags(&remote)
+                .tags(remote)
                 .await?
                 .iter()
                 .map(|tag| tag.replace('_', "+"))
@@ -430,7 +477,7 @@ async fn fetch_oci(
     };
     let tag = version_tag(&version);
     let fetched = client
-        .manifest(&remote, &tag)
+        .manifest(remote, &tag)
         .await?
         .ok_or_else(|| Error::NotFound(format!("{shown}:{tag}")))?;
     let manifest = match Document::parse(&fetched.bytes, &shown)? {
@@ -444,17 +491,30 @@ async fn fetch_oci(
         .ok_or_else(|| Error::Chart(format!("{shown}:{tag} has no chart layer")))?;
     client
         .pull_blobs(
-            &remote,
+            remote,
             std::iter::once(&manifest.config).chain(&manifest.layers),
             store,
         )
         .await?;
     store.put_bytes(&fetched.bytes, Some(&fetched.digest))?;
 
-    // The manifest is kept byte for byte, so the chart keeps the digest it has upstream.
+    // The manifest is kept byte for byte, so the chart keeps the digest it has upstream and
+    // its referrers still name it.
     let metadata = read_metadata(store.open_blob(&chart_layer.digest)?)?;
     check_names(&metadata)?;
-    record(store, &metadata, fetched.descriptor())
+    let entry = chart_entry(&metadata, fetched.descriptor())?;
+    let mut entries = vec![entry.clone()];
+    let mut referrers = 0;
+    if options.referrers {
+        let fetched = chart_referrers(store, client, remote, &entry, out).await;
+        referrers = fetched.entries.len();
+        entries.extend(fetched.entries);
+        if referrers > 0 {
+            out.info(&format!("{}: {referrers} referrer(s) stored", entry.name));
+        }
+    }
+    store.put_entries(entries)?;
+    Ok((entry, referrers))
 }
 
 /// Collects every `image:` value in rendered manifests or in a `helm.sh/images` annotation.

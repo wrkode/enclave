@@ -13,8 +13,8 @@ use tokio::io::AsyncWriteExt;
 use crate::digest::{Digest, Hasher};
 use crate::error::{Error, Result};
 use crate::oci::{
-    Descriptor, Document, Index, Platform, ANN_KIND, ANN_PLATFORMS, ANN_REF_NAME, ANN_SUBJECT,
-    MAX_MANIFEST_BYTES,
+    Descriptor, Document, Index, Platform, ANN_CHART_NAME, ANN_KIND, ANN_PLATFORMS, ANN_REF_NAME,
+    ANN_SUBJECT, MAX_MANIFEST_BYTES,
 };
 use crate::reference::Reference;
 
@@ -108,6 +108,23 @@ impl Entry {
         }
     }
 
+    /// The name of a chart entry, or of the chart a referrer entry is about.
+    pub fn chart(&self) -> Option<&str> {
+        match self.kind {
+            Kind::Chart => self.name.split(':').next(),
+            Kind::Referrer => self.annotation(ANN_CHART_NAME),
+            Kind::Image | Kind::Signature | Kind::File => None,
+        }
+    }
+
+    // What a signature or referrer belongs with, and what an image or chart holds them for.
+    fn owner(&self) -> Option<Owner> {
+        match self.chart() {
+            Some(chart) => Some(Owner::Chart(chart.to_string())),
+            None => self.repository().map(Owner::Repository),
+        }
+    }
+
     /// The platform filter the image was added with, or `None` when every platform is kept.
     pub fn kept_platforms(&self) -> Option<Vec<Platform>> {
         let value = self.annotation(ANN_PLATFORMS)?;
@@ -118,6 +135,14 @@ impl Entry {
                 .collect(),
         )
     }
+}
+
+// Signatures and referrers of an image belong with its repository; referrers of a chart
+// belong with the chart's name, under which the chart and they are served.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Owner {
+    Repository(String),
+    Chart(String),
 }
 
 /// Every blob an entry needs, and what is wrong with it if anything.
@@ -145,7 +170,7 @@ pub struct Listing {
     pub digest: Digest,
     pub size: u64,
     pub platforms: Vec<String>,
-    /// On an image, how many stored referrers point at it or at one of its platforms.
+    /// On an image or chart, how many stored referrers point at it or at one of its platforms.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub referrers: Option<usize>,
     /// On a signature or referrer, the digest it is about.
@@ -640,8 +665,8 @@ impl Store {
         Ok(names.to_vec())
     }
 
-    /// The manifests of an image entry that something can be about: the entry's own digest,
-    /// and for an index every entry of it the store keeps.
+    /// The manifests of an image or chart entry that something can be about: the entry's own
+    /// digest, and for an index every entry of it the store keeps.
     pub fn subjects(&self, image: &Entry) -> BTreeSet<Digest> {
         let mut subjects = BTreeSet::from([image.descriptor.digest.clone()]);
         if let Ok(Document::Index(index)) = self.read_document(&image.descriptor.digest) {
@@ -656,27 +681,29 @@ impl Store {
         subjects
     }
 
-    /// Removes signatures and referrers whose subject is no longer held by an image entry
-    /// of the same repository. Their blobs go with the next garbage collection.
+    /// Removes signatures and referrers whose subject is no longer held by an image entry of
+    /// the same repository, or by the chart they are about. Their blobs go with the next
+    /// garbage collection.
     pub fn prune_orphans(&self) -> Result<Vec<String>> {
         let _index = self.lock_index();
         let entries = self.entries()?;
-        let mut held: BTreeSet<(String, String)> = BTreeSet::new();
-        for image in entries.iter().filter(|e| e.kind == Kind::Image) {
-            let Some(repository) = image.repository() else {
+        let mut held: BTreeSet<(Owner, String)> = BTreeSet::new();
+        for holder in entries
+            .iter()
+            .filter(|e| matches!(e.kind, Kind::Image | Kind::Chart))
+        {
+            let Some(owner) = holder.owner() else {
                 continue;
             };
-            for subject in self.subjects(image) {
-                held.insert((repository.clone(), subject.to_string()));
+            for subject in self.subjects(holder) {
+                held.insert((owner.clone(), subject.to_string()));
             }
         }
         let orphans: Vec<String> = entries
             .iter()
             .filter(|e| matches!(e.kind, Kind::Signature | Kind::Referrer))
-            .filter(|e| match (e.repository(), e.subject()) {
-                (Some(repository), Some(subject)) => {
-                    !held.contains(&(repository, subject.to_string()))
-                }
+            .filter(|e| match (e.owner(), e.subject()) {
+                (Some(owner), Some(subject)) => !held.contains(&(owner, subject.to_string())),
                 _ => false,
             })
             .map(|e| e.name.clone())
@@ -800,7 +827,7 @@ impl Store {
                     Kind::Image => self.platforms(entry),
                     _ => Vec::new(),
                 },
-                referrers: (entry.kind == Kind::Image)
+                referrers: matches!(entry.kind, Kind::Image | Kind::Chart)
                     .then(|| self.referrers_of(entry, &entries).len()),
                 subject: entry.subject().map(str::to_string),
                 artifact_type: entry.descriptor.artifact_type.clone(),
@@ -808,13 +835,13 @@ impl Store {
             .collect())
     }
 
-    /// The referrer entries about an image entry or one of its kept manifests.
-    pub fn referrers_of<'a>(&self, image: &Entry, entries: &'a [Entry]) -> Vec<&'a Entry> {
-        let repository = image.repository();
-        let subjects = self.subjects(image);
+    /// The referrer entries about an image or chart entry, or one of the image's kept manifests.
+    pub fn referrers_of<'a>(&self, holder: &Entry, entries: &'a [Entry]) -> Vec<&'a Entry> {
+        let owner = holder.owner();
+        let subjects = self.subjects(holder);
         entries
             .iter()
-            .filter(|e| e.kind == Kind::Referrer && e.repository() == repository)
+            .filter(|e| e.kind == Kind::Referrer && e.owner() == owner)
             .filter(|e| {
                 e.subject()
                     .is_some_and(|subject| subjects.iter().any(|s| s.as_str() == subject))

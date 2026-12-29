@@ -149,7 +149,7 @@ struct ImageArgs {
     /// Keep only this platform (os/arch[/variant]); repeat for several
     #[arg(long = "platform", value_name = "OS/ARCH")]
     platforms: Vec<String>,
-    /// Do not look for signatures or other referrers of the image
+    /// Do not look for signatures or other referrers
     #[arg(long)]
     no_signatures: bool,
     /// Reach the registry or repository without TLS
@@ -357,6 +357,7 @@ async fn run(cli: Cli) -> Result<()> {
             let (store, _lock) = open_for_writing(&root).await?;
             let mut options = ChartOptions::new(&repo);
             options.version = version;
+            options.referrers = !fetch.no_signatures;
             options.add_images = add_images;
             options.plain_http = fetch.plain_http;
             options.helm = helm.helm;
@@ -365,7 +366,14 @@ async fn run(cli: Cli) -> Result<()> {
                 ..fetch.options(policy(&policy_file)?)?
             };
             let outcome = add_chart(&store, &client(jobs)?, &name, &options, &out).await?;
-            println!("added {} {}", outcome.name, outcome.digest);
+            if outcome.referrers > 0 {
+                println!(
+                    "added {} {} ({} referrer(s) stored)",
+                    outcome.name, outcome.digest, outcome.referrers
+                );
+            } else {
+                println!("added {} {}", outcome.name, outcome.digest);
+            }
             for image in &outcome.images {
                 println!("added {image}");
             }
