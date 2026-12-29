@@ -6,6 +6,18 @@ when it does.
 
 ## [Unreleased]
 
+### Added
+
+- Referrers that are an image index, such as one artifact per platform attached under a
+  single subject, are stored with the manifests they list, and served, archived and copied
+  like other referrers. They used to be skipped with a warning.
+- Charts from a registry come with their referrers, such as signatures made by cosign 3.
+  `add chart` and `sync` store them, and `sync` looks again for a chart it already has. They
+  are served and copied under the chart's name, so `cosign verify` works against the mirror,
+  and are removed with the chart. `--no-signatures` on `add chart`, or the new `signatures:
+  false` on a chart in a content manifest, skips them and the signatures of the images the
+  chart deploys.
+
 ## [0.9.0] - 2026-12-29
 
 ### Added

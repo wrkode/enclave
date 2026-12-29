@@ -2,7 +2,7 @@
 
 use crate::digest::Digest;
 use crate::error::{Error, Result};
-use crate::oci::{Descriptor, Document, Index, ANN_SUBJECT};
+use crate::oci::{Descriptor, Document, Index, Manifest, ANN_SUBJECT};
 use crate::registry_client::{RegistryClient, Remote};
 use crate::report::Reporter;
 use crate::store::{make_entry, Entry, Kind, Store};
@@ -33,19 +33,31 @@ pub fn entry_name(remote: &Remote, referrer: &Digest) -> String {
 }
 
 /// The descriptor a referrers listing carries for a stored referrer.
-// The listing repeats the manifest's annotations and its artifact type, which is the config
-// media type when the manifest names none.
 pub fn descriptor(store: &Store, entry: &Entry) -> Result<Descriptor> {
     let mut descriptor = Descriptor::new(
         &entry.descriptor.media_type,
         entry.descriptor.digest.clone(),
         entry.descriptor.size,
     );
-    if let Document::Manifest(manifest) = store.read_document(&entry.descriptor.digest)? {
-        descriptor.artifact_type = manifest.artifact_type.or(Some(manifest.config.media_type));
-        descriptor.annotations = manifest.annotations;
-    }
+    let document = store.read_document(&entry.descriptor.digest)?;
+    descriptor.artifact_type = artifact_type(&document);
+    descriptor.annotations = match document {
+        Document::Manifest(manifest) => manifest.annotations,
+        Document::Index(index) => index.annotations,
+    };
     Ok(descriptor)
+}
+
+// The artifact type a listing gives a referrer: a manifest's own, or its config media type
+// when it names none; an index's own, which it may not have.
+fn artifact_type(document: &Document) -> Option<String> {
+    match document {
+        Document::Manifest(manifest) => manifest
+            .artifact_type
+            .clone()
+            .or_else(|| Some(manifest.config.media_type.clone())),
+        Document::Index(index) => index.artifact_type.clone(),
+    }
 }
 
 /// The listing of stored referrers of `subject` among `entries`, ordered by digest so the
@@ -118,13 +130,13 @@ async fn store_referrer(
             .ok_or_else(|| Error::NotFound(format!("referrer {what}")))?;
         (manifest.bytes, manifest.media_type)
     };
-    let Document::Manifest(manifest) = Document::parse(&bytes, what)? else {
-        return Err(Error::Unsupported(format!(
-            "referrer {what} is an index, not a manifest"
-        )));
+    let document = Document::parse(&bytes, what)?;
+    // A listing is only a claim; the referrer itself must name the subject.
+    let named = match &document {
+        Document::Manifest(manifest) => manifest.subject.as_ref(),
+        Document::Index(index) => index.subject.as_ref(),
     };
-    // A listing is only a claim; the manifest itself must name the subject.
-    if manifest.subject.as_ref().map(|s| &s.digest) != Some(subject) {
+    if named.map(|s| &s.digest) != Some(subject) {
         return Err(Error::InvalidManifest {
             what: what.to_string(),
             reason: format!(
@@ -132,16 +144,27 @@ async fn store_referrer(
             ),
         });
     }
-    let blobs = std::iter::once(&manifest.config)
-        .chain(&manifest.layers)
-        .filter(|blob| !blob.is_foreign());
-    let (pulled, reused) = client.pull_blobs(remote, blobs, store).await?;
-    fetched.blobs_fetched += pulled;
-    fetched.blobs_reused += reused;
+    // An index goes in after its manifests, and each manifest after its blobs.
+    let mut children = Vec::new();
+    match &document {
+        Document::Manifest(manifest) => {
+            pull_blobs(store, client, remote, manifest, fetched).await?
+        }
+        Document::Index(index) => {
+            for child in &index.manifests {
+                let (bytes, manifest) = child_manifest(store, client, remote, what, child).await?;
+                pull_blobs(store, client, remote, &manifest, fetched).await?;
+                children.push((child, bytes));
+            }
+        }
+    }
+    for (child, bytes) in children {
+        store.put_bytes(&bytes, Some(&child.digest))?;
+    }
     let (digest, size) = store.put_bytes(&bytes, Some(&listed.digest))?;
 
     let mut descriptor = Descriptor::new(&media_type, digest, size);
-    descriptor.artifact_type = manifest.artifact_type.or(Some(manifest.config.media_type));
+    descriptor.artifact_type = artifact_type(&document);
     descriptor
         .annotations
         .insert(ANN_SUBJECT.to_string(), subject.to_string());
@@ -155,8 +178,54 @@ async fn store_referrer(
     Ok(())
 }
 
+// The config and layers of a referrer's manifest, except those hosted elsewhere.
+async fn pull_blobs(
+    store: &Store,
+    client: &RegistryClient,
+    remote: &Remote,
+    manifest: &Manifest,
+    fetched: &mut Fetched,
+) -> Result<()> {
+    let blobs = std::iter::once(&manifest.config)
+        .chain(&manifest.layers)
+        .filter(|blob| !blob.is_foreign());
+    let (pulled, reused) = client.pull_blobs(remote, blobs, store).await?;
+    fetched.blobs_fetched += pulled;
+    fetched.blobs_reused += reused;
+    Ok(())
+}
+
+// A manifest listed in a referrer that is an index. Like an image index, it holds manifests
+// and not further indexes.
+async fn child_manifest(
+    store: &Store,
+    client: &RegistryClient,
+    remote: &Remote,
+    referrer: &str,
+    child: &Descriptor,
+) -> Result<(Vec<u8>, Manifest)> {
+    let bytes = if store.has_blob(&child.digest) {
+        store.read_small_blob(&child.digest)?
+    } else {
+        let fetched = client
+            .manifest(remote, child.digest.as_str())
+            .await?
+            .ok_or_else(|| {
+                Error::NotFound(format!("manifest {} of referrer {referrer}", child.digest))
+            })?;
+        fetched.bytes
+    };
+    match Document::parse(&bytes, child.digest.as_str())? {
+        Document::Manifest(manifest) => Ok((bytes, manifest)),
+        Document::Index(_) => Err(Error::Unsupported(format!(
+            "referrer {referrer} lists an index, {}, where a manifest is expected",
+            child.digest
+        ))),
+    }
+}
+
 /// Fetches the referrers of each subject, one level deep: referrers of referrers are not
-/// followed. Their blobs are stored; their entries are returned for the caller to record. A
+/// followed. A referrer that is an index comes with the manifests it lists. Their blobs are stored; their entries are returned for the caller to record. A
 /// subject whose referrers cannot be read is reported and skipped.
 pub async fn fetch_referrers(
     store: &Store,

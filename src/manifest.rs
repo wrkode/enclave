@@ -72,6 +72,9 @@ pub struct ChartSpec {
     pub repo: String,
     #[serde(default)]
     pub version: Option<String>,
+    /// Signatures and other referrers of the chart and of the images `addImages` finds.
+    #[serde(default = "enabled")]
+    pub signatures: bool,
     #[serde(default)]
     pub add_images: bool,
     /// Platforms kept for the images `addImages` finds.
@@ -221,11 +224,13 @@ pub async fn sync(
     for chart in &manifest.spec.charts {
         let mut options = ChartOptions::new(&chart.repo);
         options.version = chart.version.clone();
+        options.referrers = chart.signatures;
         options.add_images = chart.add_images;
         options.plain_http = chart.plain_http;
         options.skip_if_present = true;
         options.helm = helm.to_path_buf();
         options.image.platforms = parse_platforms(&chart.platforms)?;
+        options.image.signatures = chart.signatures;
         options.image.plain_http = chart.plain_http;
         options.image.policy = policy.clone();
         items.push(Box::pin(async move {
@@ -318,6 +323,7 @@ spec:
       addImages: true
     - name: other
       repo: oci://registry.example.test/charts
+      signatures: false
   files:
     - path: ./bin/tool
       name: tool
@@ -336,6 +342,8 @@ spec:
         assert!(manifest.spec.images[0].signatures);
         assert!(!manifest.spec.images[1].signatures);
         assert!(manifest.spec.charts[0].add_images);
+        assert!(manifest.spec.charts[0].signatures);
+        assert!(!manifest.spec.charts[1].signatures);
         assert_eq!(manifest.spec.charts[1].version, None);
         assert_eq!(manifest.spec.files[0].name.as_deref(), Some("tool"));
         assert!(manifest.spec.files[1].url.is_some());

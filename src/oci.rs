@@ -187,8 +187,13 @@ pub struct Index {
     pub schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_type: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub manifests: Vec<Descriptor>,
+    /// The manifest this index is about, which makes it a referrer of that manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<Descriptor>,
     #[serde(
         default,
         deserialize_with = "null_as_default",
@@ -202,7 +207,9 @@ impl Index {
         Index {
             schema_version: 2,
             media_type: Some(MEDIA_OCI_INDEX.to_string()),
+            artifact_type: None,
             manifests: Vec::new(),
+            subject: None,
             annotations: BTreeMap::new(),
         }
     }

@@ -12,8 +12,6 @@ Nothing at the moment. Items move here from Later when work on them starts.
 
 - **More verification.** Signatures from transparency logs that rely on a timestamp
   authority (Rekor v2), and verification of charts.
-- **More referrers.** Following referrers that are themselves an index, and referrers of
-  charts.
 - **macOS in CI.** Building and testing on macOS so a store can be prepared on a workstation
   with a tested binary. Linux on x86_64 and ARM64 stays the primary target.
 
