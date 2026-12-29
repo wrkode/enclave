@@ -408,6 +408,12 @@ mod tests {
         use super::*;
         use std::os::unix::fs::PermissionsExt;
 
+        // Each test here holds this for as long as it runs. A process started while another
+        // test's script is still open for writing inherits that descriptor until it execs, and
+        // running the script in that moment fails with "Text file busy". Tests that write and
+        // run scripts therefore take turns.
+        static SCRIPTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
         // Writes `docker-credential-<name>` as a shell script into `dir`.
         fn helper(dir: &std::path::Path, name: &str, script: &str) {
             let path = dir.join(format!("docker-credential-{name}"));
@@ -423,6 +429,7 @@ mod tests {
 
         #[tokio::test]
         async fn the_registry_helper_comes_before_the_default_and_auths() {
+            let _scripts = SCRIPTS.lock().await;
             let dir = tempfile::tempdir().unwrap();
             // Answers with the address it was given, so the test sees what it was asked.
             helper(
@@ -457,6 +464,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_token_user_name_means_an_identity_token() {
+            let _scripts = SCRIPTS.lock().await;
             let dir = tempfile::tempdir().unwrap();
             helper(
                 dir.path(),
@@ -472,6 +480,7 @@ mod tests {
 
         #[tokio::test]
         async fn not_found_falls_back_to_auths_and_the_helper_is_asked_once() {
+            let _scripts = SCRIPTS.lock().await;
             let dir = tempfile::tempdir().unwrap();
             let calls = dir.path().join("calls");
             helper(
@@ -498,6 +507,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_failing_helper_is_an_error_naming_it() {
+            let _scripts = SCRIPTS.lock().await;
             let dir = tempfile::tempdir().unwrap();
             helper(
                 dir.path(),
@@ -515,6 +525,7 @@ mod tests {
 
         #[tokio::test]
         async fn an_unreadable_answer_is_not_quoted() {
+            let _scripts = SCRIPTS.lock().await;
             let dir = tempfile::tempdir().unwrap();
             helper(dir.path(), "garbled", "printf 'Secret: s3cret'");
             let credentials = with_helpers(dir.path(), r#"{"credsStore":"garbled"}"#);

@@ -9,13 +9,21 @@ use enclave::chart::{add_chart, ChartOptions};
 use enclave::serve;
 use enclave::store::Kind;
 
+// Every test here starts processes, and most write the script they run. A process started
+// while another test's script is still open for writing inherits that descriptor until it
+// execs, and running the script in that moment fails with "Text file busy". The tests
+// therefore take turns: each holds this for as long as its setup lives.
+static PROCESSES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Setup {
     dir: tempfile::TempDir,
     registry: Server,
+    _turn: tokio::sync::MutexGuard<'static, ()>,
 }
 
 // The chart names one image in its annotation and another only in a template.
 async fn setup() -> Setup {
+    let turn = PROCESSES.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let source = new_store(dir.path(), "source");
     put_image(&source, "registry.example.test/team/annotated:1.0", 51);
@@ -36,7 +44,11 @@ async fn setup() -> Setup {
         ),
     ]);
     put_chart(&source, &archive);
-    Setup { dir, registry }
+    Setup {
+        dir,
+        registry,
+        _turn: turn,
+    }
 }
 
 fn options(setup: &Setup, helm: &Path) -> ChartOptions {
@@ -187,6 +199,7 @@ async fn an_image_that_cannot_be_pulled_is_reported_and_the_rest_are_added() {
 // Runs only where a real helm is installed; the cases above cover the logic without it.
 #[tokio::test]
 async fn real_helm_renders_the_chart_when_it_is_installed() {
+    let setup = setup().await;
     let installed = std::process::Command::new("helm")
         .arg("version")
         .output()
@@ -195,7 +208,6 @@ async fn real_helm_renders_the_chart_when_it_is_installed() {
         eprintln!("skipped: helm is not installed");
         return;
     }
-    let setup = setup().await;
     let target = new_store(setup.dir.path(), "target");
     let outcome = add_chart(
         &target,
