@@ -6,6 +6,8 @@ when it does.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-29
+
 ### Added
 
 - `serve registry` and `serve files` take `--client-ca`: with it, only clients presenting a
@@ -147,7 +149,8 @@ The first published release.
 - Static Linux binaries for amd64 and arm64 with a `SHA256SUMS` file, and a multi-architecture
   image, `ghcr.io/wrkode/enclave`.
 
-[Unreleased]: https://github.com/wrkode/enclave/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/wrkode/enclave/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/wrkode/enclave/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/wrkode/enclave/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/wrkode/enclave/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/wrkode/enclave/compare/v0.5.0...v0.6.0
