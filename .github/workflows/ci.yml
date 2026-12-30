@@ -67,8 +67,8 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --no-deps --locked
 
-  # Linux stays the primary target. This keeps a binary built on a Mac, to prepare a store on a
-  # workstation, linted and tested on both kinds of Mac.
+  # Linux stays the primary target. This keeps the macOS binaries, which releases carry and
+  # which help prepare a store on a workstation, linted and tested on both kinds of Mac.
   macos:
     name: macOS (${{ matrix.arch }})
     strategy:
@@ -109,9 +109,13 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+      # The same build the release workflow runs.
       - name: Build the release binary and check that it runs
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           cargo build --release --locked
+          otool -L target/release/enclave
           file target/release/enclave
           target/release/enclave --version
 

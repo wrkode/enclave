@@ -6,11 +6,12 @@ when it does.
 
 ## [Unreleased]
 
-### Changed
+### Added
 
-- CI now lints, tests and builds enclave on macOS, on Apple silicon and on Intel, so building
-  from source on a Mac gives a tested binary. Linux stays the primary target, and releases
-  still have Linux binaries only.
+- Release binaries for macOS 11 or newer, on Apple silicon and on Intel:
+  `enclave-<version>-darwin-arm64` and `enclave-<version>-darwin-amd64`, with checksums and
+  signed build provenance like the Linux ones. They are not signed or notarized by Apple.
+  CI lints, tests and builds enclave on both kinds of Mac. Linux stays the primary target.
 
 ## [0.11.0] - 2026-12-30
 

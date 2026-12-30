@@ -43,6 +43,23 @@ Pick one:
   sudo install -m 0755 enclave-$version-linux-$arch /usr/local/bin/enclave
   ```
 
+- **A release binary for macOS** 11 or newer, on Apple silicon or Intel, for preparing a store
+  on a workstation:
+
+  ```sh
+  version=0.11.0
+  arch=$(uname -m | sed -e 's/x86_64/amd64/')
+  curl -LO https://github.com/wrkode/enclave/releases/download/v$version/enclave-$version-darwin-$arch
+  curl -LO https://github.com/wrkode/enclave/releases/download/v$version/SHA256SUMS
+  shasum -a 256 --check --ignore-missing SHA256SUMS
+  sudo install -m 0755 enclave-$version-darwin-$arch /usr/local/bin/enclave
+  ```
+
+  The macOS binaries are not signed or notarized by Apple. Downloaded with `curl` as above,
+  they run as they are; downloaded with a browser, macOS refuses to open one until you remove
+  the quarantine mark with `xattr -d com.apple.quarantine enclave-$version-darwin-$arch`.
+  Check the checksum and the provenance (below) first.
+
 - **The container image**, for both architectures: `ghcr.io/wrkode/enclave:0.11.0`
   (see [The container image](#the-container-image)).
 
@@ -57,11 +74,13 @@ Then follow [the walkthrough](#a-two-minute-walkthrough).
 ### Verifying a release
 
 Each release also has an SPDX SBOM, `enclave-<version>.spdx.json`, listing the crates the
-binaries are built from. The binaries and the image carry signed build provenance, which
-the [GitHub CLI](https://cli.github.com/) checks against this repository's release workflow:
+binaries are built from. The binaries, for Linux and macOS, and the image carry signed build
+provenance, which the [GitHub CLI](https://cli.github.com/) checks against this repository's
+release workflow:
 
 ```sh
 gh attestation verify enclave-0.11.0-linux-amd64 --repo wrkode/enclave
+gh attestation verify enclave-0.11.0-darwin-arm64 --repo wrkode/enclave
 gh attestation verify oci://ghcr.io/wrkode/enclave:0.11.0 --repo wrkode/enclave
 ```
 
@@ -78,9 +97,9 @@ store built on one architecture is served unchanged from the other.
 | Container image | `ghcr.io/wrkode/enclave` | `ghcr.io/wrkode/enclave` |
 
 Linux is the primary target. On macOS, which is handy for preparing a store on a workstation,
-CI lints, tests and builds enclave on Apple silicon and on Intel, so a binary built from source
-there (`cargo install`, above) is a tested one. Releases have Linux binaries only. Other
-targets are expected to build from source but are not tested.
+CI lints, tests and builds enclave on Apple silicon and on Intel, and releases carry a binary
+for each, built on a runner of that kind the same way. Other targets are expected to build from
+source but are not tested.
 
 ### Release binaries
 
@@ -88,6 +107,10 @@ Each release has a static binary per architecture, `enclave-<version>-linux-<arc
 `SHA256SUMS` file (see [Install](#install)). The binaries have no dependencies, not even a C
 library, so they run on any Linux of that architecture and can be copied straight into an
 operating system image.
+
+The macOS binaries, `enclave-<version>-darwin-amd64` and `enclave-<version>-darwin-arm64`,
+link only libraries that are part of macOS, and need macOS 11 or newer. They carry the same
+checksums and provenance as the Linux ones.
 
 ### The container image
 
