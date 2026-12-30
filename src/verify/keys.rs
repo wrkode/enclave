@@ -12,6 +12,25 @@ const P384: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
 const ED25519: &[u8] = &[0x2b, 0x65, 0x70];
 const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 
+/// A hash function a signature can be made with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hash {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl Hash {
+    pub fn digest(self, data: &[u8]) -> Vec<u8> {
+        let algorithm = match self {
+            Hash::Sha256 => &ring::digest::SHA256,
+            Hash::Sha384 => &ring::digest::SHA384,
+            Hash::Sha512 => &ring::digest::SHA512,
+        };
+        ring::digest::digest(algorithm, data).as_ref().to_vec()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Algorithm {
     EcdsaP256,
@@ -63,6 +82,25 @@ impl PublicKey {
             key: der::bit_string_bytes(&key)?.to_vec(),
             spki: spki.to_vec(),
         })
+    }
+
+    /// True when `signature` is this key's signature over `message`, made with the hash
+    /// `hash`. Ed25519 has its own hash and ignores it.
+    pub fn verifies_with(&self, hash: Hash, message: &[u8], signature: &[u8]) -> bool {
+        let algorithm: &'static dyn VerificationAlgorithm = match (&self.algorithm, hash) {
+            (Algorithm::EcdsaP256, Hash::Sha256) => &signature::ECDSA_P256_SHA256_ASN1,
+            (Algorithm::EcdsaP256, Hash::Sha384) => &signature::ECDSA_P256_SHA384_ASN1,
+            (Algorithm::EcdsaP384, Hash::Sha256) => &signature::ECDSA_P384_SHA256_ASN1,
+            (Algorithm::EcdsaP384, Hash::Sha384) => &signature::ECDSA_P384_SHA384_ASN1,
+            (Algorithm::EcdsaP256 | Algorithm::EcdsaP384, Hash::Sha512) => return false,
+            (Algorithm::Ed25519, _) => &signature::ED25519,
+            (Algorithm::Rsa, Hash::Sha256) => &signature::RSA_PKCS1_2048_8192_SHA256,
+            (Algorithm::Rsa, Hash::Sha384) => &signature::RSA_PKCS1_2048_8192_SHA384,
+            (Algorithm::Rsa, Hash::Sha512) => &signature::RSA_PKCS1_2048_8192_SHA512,
+        };
+        UnparsedPublicKey::new(algorithm, &self.key)
+            .verify(message, signature)
+            .is_ok()
     }
 
     /// True when `signature` is this key's signature over `message`.

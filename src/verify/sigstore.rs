@@ -1,5 +1,5 @@
 //! Sigstore's keyless signing: certificates from a Fulcio authority, checked against a trusted
-//! root, and entries in a Rekor transparency log that say when a signature was made.
+//! root, and entries in a Rekor transparency log that show a signature was made public.
 
 use std::time::Duration;
 
@@ -25,13 +25,13 @@ const SCT_LIST: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x04, 
 
 /// A span of time in seconds since the epoch; no end means it is still valid.
 #[derive(Clone, Copy, Debug)]
-struct Validity {
+pub(super) struct Validity {
     start: i64,
     end: Option<i64>,
 }
 
 impl Validity {
-    fn contains(&self, time: i64) -> bool {
+    pub(super) fn contains(&self, time: i64) -> bool {
         time >= self.start && self.end.is_none_or(|end| time <= end)
     }
 }
@@ -44,10 +44,47 @@ struct Log {
 }
 
 #[derive(Debug)]
-struct Authority {
+pub(super) struct Authority {
     // The issuing certificate first and the root last.
-    chain: Vec<Vec<u8>>,
-    valid: Validity,
+    pub(super) chain: Vec<Vec<u8>>,
+    pub(super) valid: Validity,
+}
+
+impl Authority {
+    // Checks that `leaf` chains to this authority as of `time`, for the purpose `usage`.
+    pub(super) fn verifies(
+        &self,
+        leaf: &[u8],
+        time: i64,
+        usage: &'static [u8],
+    ) -> Result<(), String> {
+        let end_entity_der = CertificateDer::from(leaf);
+        let end_entity = webpki::EndEntityCert::try_from(&end_entity_der)
+            .map_err(|e| format!("unreadable certificate: {e:?}"))?;
+        let when = UnixTime::since_unix_epoch(Duration::from_secs(
+            u64::try_from(time).map_err(|_| "a time before 1970")?,
+        ));
+        let anchor_der = CertificateDer::from(self.chain.last().unwrap().as_slice());
+        let anchor = webpki::anchor_from_trusted_cert(&anchor_der)
+            .map_err(|e| format!("unusable root certificate: {e:?}"))?
+            .to_owned();
+        let intermediates: Vec<CertificateDer<'_>> = self.chain[..self.chain.len() - 1]
+            .iter()
+            .map(|c| CertificateDer::from(c.as_slice()))
+            .collect();
+        end_entity
+            .verify_for_usage(
+                webpki::ALL_VERIFICATION_ALGS,
+                &[anchor],
+                &intermediates,
+                when,
+                webpki::KeyUsage::required(usage),
+                None,
+                None,
+            )
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"))
+    }
 }
 
 /// The keys and certificates keyless signatures are checked against.
@@ -56,6 +93,7 @@ pub struct TrustedRoot {
     tlogs: Vec<Log>,
     ctlogs: Vec<Log>,
     authorities: Vec<Authority>,
+    pub(super) timestamp_authorities: Vec<Authority>,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +106,8 @@ struct RootJson {
     ctlogs: Vec<LogJson>,
     #[serde(default)]
     certificate_authorities: Vec<AuthorityJson>,
+    #[serde(default)]
+    timestamp_authorities: Vec<AuthorityJson>,
 }
 
 #[derive(Deserialize)]
@@ -162,26 +202,30 @@ impl TrustedRoot {
             }
             Ok(out)
         };
-        let mut authorities = Vec::new();
-        for authority in &root.certificate_authorities {
-            let chain = authority
-                .cert_chain
-                .certificates
-                .iter()
-                .map(|c| decode(&c.raw_bytes))
-                .collect::<Result<Vec<_>, _>>()?;
-            if chain.is_empty() {
-                return Err("a certificate authority without certificates".to_string());
+        let authorities = |list: &[AuthorityJson]| -> Result<Vec<Authority>, String> {
+            let mut out = Vec::new();
+            for authority in list {
+                let chain = authority
+                    .cert_chain
+                    .certificates
+                    .iter()
+                    .map(|c| decode(&c.raw_bytes))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if chain.is_empty() {
+                    return Err("a certificate authority without certificates".to_string());
+                }
+                out.push(Authority {
+                    chain,
+                    valid: validity(&authority.valid_for)?,
+                });
             }
-            authorities.push(Authority {
-                chain,
-                valid: validity(&authority.valid_for)?,
-            });
-        }
+            Ok(out)
+        };
         Ok(TrustedRoot {
             tlogs: logs(&root.tlogs)?,
             ctlogs: logs(&root.ctlogs)?,
-            authorities,
+            authorities: authorities(&root.certificate_authorities)?,
+            timestamp_authorities: authorities(&root.timestamp_authorities)?,
         })
     }
 
@@ -324,37 +368,11 @@ pub fn check_certificate(
     time: i64,
 ) -> Result<(Identity, PublicKey), String> {
     let cert = parse_certificate(leaf)?;
-    let end_entity_der = CertificateDer::from(leaf);
-    let end_entity = webpki::EndEntityCert::try_from(&end_entity_der)
-        .map_err(|e| format!("unreadable certificate: {e:?}"))?;
-    let when = UnixTime::since_unix_epoch(Duration::from_secs(
-        u64::try_from(time).map_err(|_| "a time before 1970")?,
-    ));
     let mut issuer_spki = None;
     let mut failures = Vec::new();
     for authority in root.authorities.iter().filter(|a| a.valid.contains(time)) {
-        let anchor_der = CertificateDer::from(authority.chain.last().unwrap().as_slice());
-        let anchor = match webpki::anchor_from_trusted_cert(&anchor_der) {
-            Ok(anchor) => anchor.to_owned(),
-            Err(e) => {
-                failures.push(format!("unusable root certificate: {e:?}"));
-                continue;
-            }
-        };
-        let intermediates: Vec<CertificateDer<'_>> = authority.chain[..authority.chain.len() - 1]
-            .iter()
-            .map(|c| CertificateDer::from(c.as_slice()))
-            .collect();
-        match end_entity.verify_for_usage(
-            webpki::ALL_VERIFICATION_ALGS,
-            &[anchor],
-            &intermediates,
-            when,
-            webpki::KeyUsage::required(EKU_CODE_SIGNING),
-            None,
-            None,
-        ) {
-            Ok(_) => {
+        match authority.verifies(leaf, time, EKU_CODE_SIGNING) {
+            Ok(()) => {
                 // The certificate that issued the leaf, whose key the timestamps commit to.
                 for candidate in &authority.chain {
                     let parsed = parse_certificate(candidate)?;
@@ -365,7 +383,7 @@ pub fn check_certificate(
                 }
                 break;
             }
-            Err(e) => failures.push(format!("{e:?}")),
+            Err(e) => failures.push(e),
         }
     }
     let issuer_spki = issuer_spki.ok_or_else(|| {
@@ -461,7 +479,9 @@ impl<'a> Tls<'a> {
 pub struct LogEntry {
     /// The entry's body, base64 as the log returned it.
     pub body: String,
-    pub integrated_time: i64,
+    /// When the log says it recorded the entry; a log that relies on timestamps from a
+    /// timestamp authority gives none.
+    pub integrated_time: Option<i64>,
     pub log_index: i64,
     pub log_id: Vec<u8>,
     pub signed_entry_timestamp: Option<Vec<u8>>,
@@ -485,36 +505,66 @@ impl LogEntry {
     }
 }
 
-/// Checks that the log recorded `entry`, and returns the time it says it did. The log's
-/// signed entry timestamp is required, because it is what makes that time trustworthy; an
-/// inclusion proof, when there is one, is checked as well.
-pub fn check_log_entry(root: &TrustedRoot, entry: &LogEntry) -> Result<i64, String> {
+/// Checks that the log recorded `entry`. A log that signs the time it recorded an entry gives
+/// a signed entry timestamp, which is checked and whose time is returned; an inclusion proof,
+/// when there is one, is checked as well. A log that does not (Rekor v2) gives an inclusion
+/// proof, which is then required, and no time: the signing time comes from `timestamps`,
+/// verified times from timestamp authorities, at each of which the log's key must have been
+/// valid.
+pub fn check_log_entry(
+    root: &TrustedRoot,
+    entry: &LogEntry,
+    timestamps: &[i64],
+) -> Result<Option<i64>, String> {
     let log = root
         .tlogs
         .iter()
         .find(|l| l.id == entry.log_id)
         .ok_or("the transparency log is not in the trusted root")?;
-    if !log.valid.contains(entry.integrated_time) {
-        return Err("the transparency log's key was not valid at the recorded time".to_string());
-    }
-    let set = entry.signed_entry_timestamp.as_ref().ok_or(
-        "the log entry has no signed entry timestamp; logs that rely on a timestamp \
-         authority instead are not supported",
-    )?;
-    let canonical = format!(
-        "{{\"body\":{},\"integratedTime\":{},\"logID\":\"{}\",\"logIndex\":{}}}",
-        serde_json::Value::String(entry.body.clone()),
-        entry.integrated_time,
-        hex(&entry.log_id),
-        entry.log_index
-    );
-    if !log.key.verifies(canonical.as_bytes(), set) {
-        return Err("the log's signed entry timestamp does not verify".to_string());
-    }
+    let logged = match (&entry.signed_entry_timestamp, entry.integrated_time) {
+        (Some(set), Some(time)) => {
+            if !log.valid.contains(time) {
+                return Err(
+                    "the transparency log's key was not valid at the recorded time".to_string(),
+                );
+            }
+            let canonical = format!(
+                "{{\"body\":{},\"integratedTime\":{},\"logID\":\"{}\",\"logIndex\":{}}}",
+                serde_json::Value::String(entry.body.clone()),
+                time,
+                hex(&entry.log_id),
+                entry.log_index
+            );
+            if !log.key.verifies(canonical.as_bytes(), set) {
+                return Err("the log's signed entry timestamp does not verify".to_string());
+            }
+            Some(time)
+        }
+        (Some(_), None) => {
+            return Err("a signed entry timestamp without the time it signs".to_string())
+        }
+        (None, _) => {
+            if entry.proof.is_none() {
+                return Err(
+                    "the log entry has neither a signed entry timestamp nor an inclusion proof"
+                        .to_string(),
+                );
+            }
+            if timestamps.is_empty() {
+                return Err("the log entry has no signed entry timestamp, and there is no timestamp from a timestamp authority to say when it was made".to_string());
+            }
+            if !timestamps.iter().all(|time| log.valid.contains(*time)) {
+                return Err(
+                    "the transparency log's key was not valid at the timestamped time".to_string(),
+                );
+            }
+            None
+        }
+    };
     if let Some(proof) = &entry.proof {
         check_inclusion(log, &decode(&entry.body)?, proof)?;
     }
-    Ok(entry.integrated_time)
+    Ok(logged)
 }
 
 fn node(left: &[u8], right: &[u8]) -> Vec<u8> {
@@ -651,6 +701,7 @@ mod tests {
         assert!(!root.tlogs.is_empty());
         assert!(!root.ctlogs.is_empty());
         assert!(root.authorities.len() >= 2);
+        assert!(!root.timestamp_authorities.is_empty());
     }
 
     #[test]

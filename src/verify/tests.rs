@@ -505,3 +505,299 @@ fn glob_patterns_match_any_run_of_characters() {
     assert!(glob("a*b*c", "aXXbYYc"));
     assert!(!glob("a*b*c", "aXXbYY"));
 }
+
+const BEACON: &str = "https://github.com/sigstore-conformance/extremely-dangerous-public-oidc-beacon/.github/workflows/extremely-dangerous-oidc-beacon.yml@refs/heads/main";
+const GITHUB_OAUTH: &str = "https://github.com/login/oauth";
+const SIGSTORE_IDENTITY: &str = "keyless@projectsigstore.iam.gserviceaccount.com";
+
+// A bundle from the Sigstore Python client's tests, stored as a referrer of `subject`; with
+// `signed`, those bytes are stored as the subject, for a signature over them.
+fn load_bundle(
+    name: &str,
+    subject: Digest,
+    signed: Option<&[u8]>,
+    change: impl FnOnce(&mut Value),
+) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("store")).unwrap();
+    let source = fixtures().join("sigstore-python");
+    if let Some(bytes) = signed {
+        assert_eq!(store.put_bytes(bytes, None).unwrap().0, subject);
+    }
+    let mut bundle: Value =
+        serde_json::from_slice(&std::fs::read(source.join(name)).unwrap()).unwrap();
+    change(&mut bundle);
+    let bytes = serde_json::to_vec(&bundle).unwrap();
+    let (layer, layer_size) = store.put_bytes(&bytes, None).unwrap();
+    let (config, _) = store.put_bytes(b"{}", None).unwrap();
+    let manifest = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": crate::oci::MEDIA_OCI_MANIFEST,
+        "config": {"mediaType": "application/vnd.oci.empty.v1+json", "digest": config, "size": 2},
+        "layers": [{"mediaType": BUNDLE_PREFIX.to_string() + ".v0.3+json", "digest": layer, "size": layer_size}],
+    });
+    let (digest, size) = store
+        .put_bytes(&serde_json::to_vec(&manifest).unwrap(), None)
+        .unwrap();
+    let mut descriptor = Descriptor::new(crate::oci::MEDIA_OCI_MANIFEST, digest.clone(), size);
+    descriptor
+        .annotations
+        .insert(ANN_SUBJECT.to_string(), subject.to_string());
+    let entry = make_entry(
+        &format!("registry.example.test/demo@{digest}"),
+        Kind::Referrer,
+        descriptor,
+    )
+    .unwrap();
+    Fixture {
+        _dir: dir,
+        store,
+        subject,
+        entries: vec![entry],
+    }
+}
+
+fn staging_policy(rules: &str) -> Policy {
+    policy(&format!(
+        "  trustedRoot: sigstore-python/staging_trusted_root.json\n{rules}"
+    ))
+}
+
+fn rekor_v2_message(change: impl FnOnce(&mut Value)) -> Fixture {
+    let signed = std::fs::read(fixtures().join("sigstore-python/staging-rekor-v2.txt")).unwrap();
+    load_bundle(
+        "staging-rekor-v2.txt.sigstore.json",
+        Digest::of(&signed),
+        Some(&signed),
+        change,
+    )
+}
+
+// The in-toto statement in the DSSE bundle names this digest as its subject.
+fn rekor_v2_dsse(change: impl FnOnce(&mut Value)) -> Fixture {
+    let subject =
+        Digest::parse("sha256:a0cfc71271d6e278e57cd332ff957c3f7043fdda354c4cbb190a30d56efa01bf")
+            .unwrap();
+    load_bundle(
+        "a.dsse.staging-rekor-v2.txt.sigstore.json",
+        subject,
+        None,
+        change,
+    )
+}
+
+#[test]
+fn rekor_v2_signatures_verify_through_their_timestamps() {
+    let message = staging_policy(&identity_rule("*", GITHUB_OAUTH, "*", ""));
+    let verified = check(
+        &message,
+        &rekor_v2_message(|_| {}),
+        "registry.example.test/demo:1",
+    )
+    .unwrap();
+    assert!(verified.starts_with("signed by "), "{verified}");
+    assert!(
+        verified.ends_with(&format!("({GITHUB_OAUTH})")),
+        "{verified}"
+    );
+
+    let attestation = staging_policy(&identity_rule(
+        "*",
+        GITHUB,
+        BEACON,
+        &format!("      attestations: [\"{SLSA}\"]\n"),
+    ));
+    let verified = check(
+        &attestation,
+        &rekor_v2_dsse(|_| {}),
+        "registry.example.test/demo:1",
+    )
+    .unwrap();
+    assert_eq!(
+        verified,
+        format!("attested ({SLSA}) by {BEACON} ({GITHUB})")
+    );
+
+    // Against Sigstore's public root, the staging log and timestamp authority are unknown.
+    let public = policy(&identity_rule("*", GITHUB_OAUTH, "*", ""));
+    let error = check(
+        &public,
+        &rekor_v2_message(|_| {}),
+        "registry.example.test/demo:1",
+    )
+    .unwrap_err();
+    assert!(error.contains("timestamp"), "{error}");
+}
+
+// Each change breaks one link: the timestamp, the need for one, the inclusion proof, the
+// checkpoint, the log entry's link to the signature.
+#[test]
+fn tampering_with_a_rekor_v2_signature_is_caught() {
+    let policy = staging_policy(&identity_rule("*", GITHUB_OAUTH, "*", ""));
+    let timestamps = "/verificationMaterial/timestampVerificationData/rfc3161Timestamps";
+    let tlog = "/verificationMaterial/tlogEntries/0";
+    type Change = Box<dyn FnOnce(&mut Value)>;
+    let cases: Vec<(&str, Change)> = vec![
+        (
+            "no timestamp from a timestamp authority",
+            Box::new(move |b: &mut Value| {
+                *b.pointer_mut(timestamps).unwrap() = Value::Array(vec![])
+            }),
+        ),
+        (
+            "not signed by a timestamp authority",
+            Box::new(move |b: &mut Value| {
+                let field = b
+                    .pointer_mut(&format!("{timestamps}/0/signedTimestamp"))
+                    .unwrap();
+                let mut der = decode(field.as_str().unwrap()).unwrap();
+                let last = der.len() - 1;
+                der[last] ^= 1;
+                *field = Value::String(base64::engine::general_purpose::STANDARD.encode(der));
+            }),
+        ),
+        (
+            "neither a signed entry timestamp nor an inclusion proof",
+            Box::new(move |b: &mut Value| {
+                b.pointer_mut(tlog)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("inclusionProof");
+            }),
+        ),
+        (
+            "does not lead to the tree's root",
+            Box::new(move |b: &mut Value| {
+                let hash = b
+                    .pointer_mut(&format!("{tlog}/inclusionProof/hashes/0"))
+                    .unwrap();
+                *hash = Value::String(base64::engine::general_purpose::STANDARD.encode([0u8; 32]));
+            }),
+        ),
+        (
+            "not signed by the transparency log",
+            Box::new(move |b: &mut Value| {
+                let field = b
+                    .pointer_mut(&format!("{tlog}/inclusionProof/checkpoint/envelope"))
+                    .unwrap();
+                let text =
+                    field
+                        .as_str()
+                        .unwrap()
+                        .replacen("\u{2014} log2025", "\u{2014} other", 1);
+                let (note, signature) = text.rsplit_once(' ').unwrap();
+                let mut bytes = decode(signature.trim()).unwrap();
+                bytes[10] ^= 1;
+                *field = Value::String(format!(
+                    "{note} {}\n",
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                ));
+            }),
+        ),
+        (
+            "not in the trusted root",
+            Box::new(move |b: &mut Value| {
+                *b.pointer_mut(&format!("{tlog}/logId/keyId")).unwrap() =
+                    Value::String(base64::engine::general_purpose::STANDARD.encode([7u8; 32]));
+            }),
+        ),
+    ];
+    for (expected, change) in cases {
+        let error = check(
+            &policy,
+            &rekor_v2_message(change),
+            "registry.example.test/demo:1",
+        )
+        .unwrap_err();
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
+}
+
+#[test]
+fn a_rekor_v2_timestamp_covers_this_very_signature() {
+    // The timestamp of one bundle put on the other, whose signature it does not cover.
+    let other: Value = serde_json::from_slice(
+        &std::fs::read(
+            fixtures().join("sigstore-python/a.dsse.staging-rekor-v2.txt.sigstore.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let pointer = "/verificationMaterial/timestampVerificationData";
+    let borrowed = other.pointer(pointer).unwrap().clone();
+    let fixture = rekor_v2_message(|b| *b.pointer_mut(pointer).unwrap() = borrowed);
+    let policy = staging_policy(&identity_rule("*", GITHUB_OAUTH, "*", ""));
+    let error = check(&policy, &fixture, "registry.example.test/demo:1").unwrap_err();
+    assert!(
+        error.contains("about something other than the signature"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_rekor_v1_signature_with_a_timestamp_checks_both() {
+    let policy = policy(&identity_rule("ghcr.io/*", GOOGLE, SIGSTORE_IDENTITY, ""));
+    let fixture = load("cosign-tsa-keyless-bundle");
+    let verified = check(&policy, &fixture, "ghcr.io/sigstore/cosign/cosign:v3.0.4").unwrap();
+    assert_eq!(
+        verified,
+        format!("signed by {SIGSTORE_IDENTITY} ({GOOGLE})")
+    );
+
+    // A timestamp that does not verify refuses the signature, even with the log's own time.
+    let layer =
+        Digest::parse("sha256:ae5bb3d77376e83ba6318a84c4d8e144c3af20334e1c2f824a4ff727e50efa46")
+            .unwrap();
+    let mut bundle: Value =
+        serde_json::from_slice(&fixture.store.read_small_blob(&layer).unwrap()).unwrap();
+    let field = bundle
+        .pointer_mut(
+            "/verificationMaterial/timestampVerificationData/rfc3161Timestamps/0/signedTimestamp",
+        )
+        .unwrap();
+    let mut der = decode(field.as_str().unwrap()).unwrap();
+    let last = der.len() - 1;
+    der[last] ^= 1;
+    *field = Value::String(base64::engine::general_purpose::STANDARD.encode(der));
+    let changed = serde_json::to_vec(&bundle).unwrap();
+    let fixture = load_with("cosign-tsa-keyless-bundle", |mut manifest| {
+        manifest["layers"][0]["digest"] = Value::String(Digest::of(&changed).to_string());
+        manifest["layers"][0]["size"] = Value::from(changed.len());
+        manifest
+    });
+    fixture.store.put_bytes(&changed, None).unwrap();
+    let error = check(&policy, &fixture, "ghcr.io/sigstore/cosign/cosign:v3.0.4").unwrap_err();
+    assert!(error.contains("timestamp"), "{error}");
+}
+
+#[test]
+fn the_rekor_v2_log_key_must_be_valid_at_the_timestamped_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut root: Value = serde_json::from_slice(
+        &std::fs::read(fixtures().join("sigstore-python/staging_trusted_root.json")).unwrap(),
+    )
+    .unwrap();
+    for log in root["tlogs"].as_array_mut().unwrap() {
+        log["publicKey"]["validFor"]["end"] = "2025-06-01T00:00:00Z".into();
+    }
+    std::fs::write(dir.path().join("root.json"), root.to_string()).unwrap();
+    let policy = Policy::parse(
+        &format!(
+            "apiVersion: enclave.wrkode.dev/v1alpha1\nkind: VerificationPolicy\nspec:\n  trustedRoot: root.json\n{}",
+            identity_rule("*", GITHUB_OAUTH, "*", "")
+        ),
+        dir.path(),
+    )
+    .unwrap();
+    let error = check(
+        &policy,
+        &rekor_v2_message(|_| {}),
+        "registry.example.test/demo:1",
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("not valid at the timestamped time"),
+        "{error}"
+    );
+}
