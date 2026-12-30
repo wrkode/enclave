@@ -27,8 +27,8 @@ The `image` run on a tag waits for any `image` run still building the same commi
 
    ```sh
    git fetch origin
-   git tag -a v0.10.0 -m "enclave 0.10.0" origin/main
-   git push origin v0.10.0
+   git tag -a v0.11.0 -m "enclave 0.11.0" origin/main
+   git push origin v0.11.0
    ```
 
    The `release` workflow refuses a tag that does not match the version in `Cargo.toml`.
@@ -36,7 +36,7 @@ The `image` run on a tag waits for any `image` run still building the same commi
 4. When both workflows have finished, check what was published:
 
    ```sh
-   version=0.10.0
+   version=0.11.0
    base=https://github.com/wrkode/enclave/releases/download/v$version
    for arch in amd64 arm64; do curl -LO $base/enclave-$version-linux-$arch; done
    curl -LO $base/enclave-$version.spdx.json
