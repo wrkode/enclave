@@ -232,14 +232,29 @@ Sigstore bundles, holding a DSSE envelope with an in-toto statement whose subjec
 digest, or a signature over the manifest itself. A key signature passes when one
 of the rule's keys verifies it (ECDSA P-256 or P-384, Ed25519, or RSA).
 
-A keyless signature passes when all of these hold:
+A keyless signature needs a trustworthy time at which it was made, because the certificate
+is valid for ten minutes. Two things can vouch for one, and a bundle may carry both:
 
-- the Rekor entry's signed entry timestamp verifies with a log key of the trusted root that
-  was valid at the recorded time, which makes that time trustworthy; an inclusion proof,
-  when present, leads to the root hash of a checkpoint signed by the same log;
-- the entry's body is about this signature: the same digest, signature and certificate;
-- the certificate chains to a Fulcio authority of the trusted root that was valid at the
-  recorded time, with the code-signing purpose, checked as of that time by rustls-webpki;
+- the Rekor entry's signed entry timestamp, which verifies with a log key of the trusted
+  root that was valid at the recorded time (Rekor v1);
+- RFC 3161 timestamps over the signature bytes, each signed by a certificate that chains, as
+  of the time it gives, to a timestamp authority of the trusted root valid at that time, with
+  the timestamping purpose; its signed attributes must hold the digest of its content.
+
+Every timestamp in the bundle must verify; one that does not refuses the signature even when
+the log's own time would do. A log that does not sign times (Rekor v2) gives none, so the
+bundle must carry a timestamp, the log's key must have been valid at each timestamped time,
+and the entry's inclusion proof is required. Then a keyless signature passes when all of
+these hold:
+
+- the inclusion proof, required for Rekor v2 and checked when present otherwise, leads to the
+  root hash of a checkpoint signed by the same log;
+- the entry's body is about this signature: the same digest, signature and certificate.
+  Rekor v2 bodies (`apiVersion` 0.0.2) hold them in binary form; Rekor v2 logs an envelope as
+  a hashedrekord over its pre-authentication encoding, its own kind for envelopes being
+  deprecated;
+- the certificate chains to a Fulcio authority of the trusted root that was valid at each
+  vouched-for time, with the code-signing purpose, checked as of that time by rustls-webpki;
 - one of its certificate transparency timestamps verifies with a CT log of the trusted root;
 - the certificate's key verifies the signature;
 - its issuer extension equals a rule identity's issuer and one of its email or URI subject
@@ -253,8 +268,9 @@ before anything is downloaded: it passes only when no rule for charts matches it
 policy allows what no rule matches. `load` checks every image and chart of the incoming index
 the same way before merging it.
 
-The DER needed for keys and certificate fields is read by a small strict reader in
-`verify::der`; chain validation and signature algorithms come from rustls-webpki and ring,
+The DER needed for keys, certificate fields and timestamps (`verify::timestamp`, which reads
+the CMS signed data and timestamp information of RFC 3161 and 5652) is read by a small strict
+reader in `verify::der`; chain validation and signature algorithms come from rustls-webpki and ring,
 which the TLS stack already brings in.
 
 ### Charts

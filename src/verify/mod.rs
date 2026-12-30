@@ -4,6 +4,7 @@
 pub mod der;
 pub mod keys;
 pub mod sigstore;
+pub mod timestamp;
 
 use std::path::Path;
 
@@ -389,13 +390,14 @@ impl Policy {
         let body = &bundle["Payload"];
         let entry = LogEntry {
             body: text(&body["body"])?,
-            integrated_time: number(&body["integratedTime"])?,
+            integrated_time: Some(number(&body["integratedTime"])?),
             log_index: number(&body["logIndex"])?,
             log_id: unhex(&text(&body["logID"])?)?,
             signed_entry_timestamp: Some(decode(&text(&bundle["SignedEntryTimestamp"])?)?),
             proof: None,
         };
-        let time = check_log_entry(root, &entry)?;
+        let time =
+            check_log_entry(root, &entry, &[])?.ok_or("a transparency log entry without a time")?;
         check_hashed_rekord(&entry.body_json()?, payload, &signature, &certificate)?;
         let (identity, key) = check_certificate(root, &certificate, time)?;
         if !key.verifies(payload, &signature) {
@@ -511,9 +513,24 @@ impl Policy {
             }),
             None => None,
         };
+        // Timestamps from a timestamp authority, over the signature; each must verify.
+        let mut times = Vec::new();
+        for timestamp in material["timestampVerificationData"]["rfc3161Timestamps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let der = decode(&text(&timestamp["signedTimestamp"])?)?;
+            times.push(timestamp::check_timestamp(root, &der, &signature)?);
+        }
+        // A log that relies on timestamps (Rekor v2) records no time, so the field is absent or 0.
+        let integrated_time = match tlog.get("integratedTime") {
+            Some(value) => Some(number(value)?).filter(|time| *time > 0),
+            None => None,
+        };
         let entry = LogEntry {
             body: text(&tlog["canonicalizedBody"])?,
-            integrated_time: number(&tlog["integratedTime"])?,
+            integrated_time,
             log_index: number(&tlog["logIndex"])?,
             log_id: decode(&text(&tlog["logId"]["keyId"])?)?,
             signed_entry_timestamp: tlog["inclusionPromise"]["signedEntryTimestamp"]
@@ -522,13 +539,25 @@ impl Policy {
                 .transpose()?,
             proof,
         };
-        let time = check_log_entry(root, &entry)?;
+        times.extend(check_log_entry(root, &entry, &times)?);
         let body = entry.body_json()?;
         match content {
             Content::Message => check_hashed_rekord(&body, &message, &signature, &certificate)?,
+            // Rekor v2 logs an envelope as a signature over its pre-authentication encoding;
+            // its own kind for envelopes is deprecated, and not accepted here.
+            Content::Dsse(_) if body["kind"] == "hashedrekord" && body["apiVersion"] == "0.0.2" => {
+                check_hashed_rekord(&body, &message, &signature, &certificate)?
+            }
             Content::Dsse(payload) => check_dsse_entry(&body, &payload, &signature, &certificate)?,
         }
-        let (identity, key) = check_certificate(root, &certificate, time)?;
+        // The certificate must have been valid at every time something vouched for.
+        let (&first, rest) = times
+            .split_first()
+            .ok_or("nothing says when the signature was made")?;
+        let (identity, key) = check_certificate(root, &certificate, first)?;
+        for time in rest {
+            check_certificate(root, &certificate, *time)?;
+        }
         if !key.verifies(&message, &signature) {
             return Err("the signature does not verify with its certificate".to_string());
         }
@@ -628,6 +657,18 @@ fn check_hashed_rekord(
         ));
     }
     let spec = &body["spec"];
+    if body["apiVersion"] == "0.0.2" {
+        // Rekor v2: binary fields as base64, and the certificate as DER.
+        let spec = &spec["hashedRekordV002"];
+        if spec["data"]["algorithm"] != "SHA2_256"
+            || decode(&text(&spec["data"]["digest"])?)? != digest(&SHA256, message).as_ref()
+            || decode(&text(&spec["signature"]["content"])?)? != signature
+            || !same_der_certificate(&spec["signature"]["verifier"], certificate)?
+        {
+            return mismatch();
+        }
+        return Ok(());
+    }
     if spec["data"]["hash"]["algorithm"] != "sha256"
         || spec["data"]["hash"]["value"] != hex(digest(&SHA256, message).as_ref())
         || decode(&text(&spec["signature"]["content"])?)? != signature
@@ -636,6 +677,14 @@ fn check_hashed_rekord(
         return mismatch();
     }
     Ok(())
+}
+
+// A Rekor v2 verifier: the certificate's DER, base64.
+fn same_der_certificate(verifier: &Value, certificate: &[u8]) -> std::result::Result<bool, String> {
+    Ok(match verifier["x509Certificate"]["rawBytes"].as_str() {
+        Some(raw) => decode(raw)? == certificate,
+        None => false,
+    })
 }
 
 fn check_dsse_entry(

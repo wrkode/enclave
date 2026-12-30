@@ -8,6 +8,11 @@ when it does.
 
 ### Added
 
+- Keyless signatures logged by Rekor v2, which signs no times: the inclusion proof and the
+  checkpoint signed by the log vouch for the entry, and RFC 3161 timestamps from a timestamp
+  authority of the trusted root for the time. Timestamps are also checked on signatures
+  logged by Rekor v1, which cosign 3 adds; every one must verify.
+
 - Verification of charts. A policy can list rules under `charts`, matched against the chart's
   name, and then `add chart`, `sync`, `load` and `verify --policy` check charts the way they
   check images: one that fails is not recorded, or, already stored, is reported. A chart from a

@@ -404,10 +404,13 @@ A signature counts when it is one of these:
   type under `attestations`.
 
 For a keyless signature, enclave checks the certificate's chain to a Fulcio authority of the
-trusted root at the time the transparency log recorded the signature, its certificate
-transparency timestamp, the log's signed entry timestamp and, when the bundle has one, its
-inclusion proof and checkpoint, and that the log entry is about this very signature. The
-issuer must match exactly; the subject may use `*`.
+trusted root at the time the signature was made, its certificate transparency timestamp, and
+that the transparency log recorded this very signature. That time comes from the log's
+signed entry timestamp, from RFC 3161 timestamps by a timestamp authority of the trusted
+root, or from both; every one the bundle carries must verify, and the certificate must have
+been valid at each. A log that does not sign times (Rekor v2) must give an inclusion proof and
+a checkpoint signed by the log, and the bundle a timestamp; with a log that does, they are
+checked when present. The issuer must match exactly; the subject may use `*`.
 
 The built-in trusted root is Sigstore's public one as of this release. For a private Sigstore
 deployment, or a newer root, point `trustedRoot` at a `trusted_root.json` obtained through a
@@ -483,9 +486,8 @@ repository signed by a private authority, add that authority to the system store
   run or the next; a file added from a URL starts again from zero, because its digest is not
   known in advance.
 - Without a policy, signatures and other referrers are stored and served, not verified. With
-  one, signatures logged by a transparency log that relies on a timestamp authority instead
-  of a signed entry timestamp (Rekor v2) are not accepted yet, and certificates are not
-  checked for revocation. A signature made with a key is checked against the key alone; a
+  one, certificates are not checked for revocation, and a Rekor v2 entry must be of the
+  hashedrekord kind, which is how Rekor v2 logs envelopes too. A signature made with a key is checked against the key alone; a
   transparency log entry next to it is neither required nor checked. Helm provenance files
   (`.prov`) are not fetched or checked.
 - An image refused by a policy leaves its downloaded blobs in the store, unreferenced, until
