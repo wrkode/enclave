@@ -6,6 +6,12 @@ when it does.
 
 ## [Unreleased]
 
+### Changed
+
+- CI now lints, tests and builds enclave on macOS, on Apple silicon and on Intel, so building
+  from source on a Mac gives a tested binary. Linux stays the primary target, and releases
+  still have Linux binaries only.
+
 ## [0.11.0] - 2026-12-30
 
 ### Added

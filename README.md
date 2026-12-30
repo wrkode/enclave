@@ -77,7 +77,10 @@ store built on one architecture is served unchanged from the other.
 | Static binary (musl) | CI and releases, built on an x86_64 runner | CI and releases, built on an ARM64 runner |
 | Container image | `ghcr.io/wrkode/enclave` | `ghcr.io/wrkode/enclave` |
 
-Other targets, macOS included, are expected to build from source but are not tested.
+Linux is the primary target. On macOS, which is handy for preparing a store on a workstation,
+CI lints, tests and builds enclave on Apple silicon and on Intel, so a binary built from source
+there (`cargo install`, above) is a tested one. Releases have Linux binaries only. Other
+targets are expected to build from source but are not tested.
 
 ### Release binaries
 
