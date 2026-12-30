@@ -10,8 +10,7 @@ Nothing at the moment. Items move here from Later when work on them starts.
 
 ## Later
 
-- **macOS in CI.** Building and testing on macOS so a store can be prepared on a workstation
-  with a tested binary. Linux on x86_64 and ARM64 stays the primary target.
+Nothing at the moment.
 
 ## Towards 1.0
 
