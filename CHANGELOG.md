@@ -6,13 +6,14 @@ when it does.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-30
+
 ### Added
 
 - Keyless signatures logged by Rekor v2, which signs no times: the inclusion proof and the
   checkpoint signed by the log vouch for the entry, and RFC 3161 timestamps from a timestamp
   authority of the trusted root for the time. Timestamps are also checked on signatures
   logged by Rekor v1, which cosign 3 adds; every one must verify.
-
 - Verification of charts. A policy can list rules under `charts`, matched against the chart's
   name, and then `add chart`, `sync`, `load` and `verify --policy` check charts the way they
   check images: one that fails is not recorded, or, already stored, is reported. A chart from a
@@ -188,7 +189,8 @@ The first published release.
 - Static Linux binaries for amd64 and arm64 with a `SHA256SUMS` file, and a multi-architecture
   image, `ghcr.io/wrkode/enclave`.
 
-[Unreleased]: https://github.com/wrkode/enclave/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/wrkode/enclave/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/wrkode/enclave/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/wrkode/enclave/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/wrkode/enclave/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/wrkode/enclave/compare/v0.7.0...v0.8.0
