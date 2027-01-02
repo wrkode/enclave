@@ -6,12 +6,15 @@ when it does.
 
 ## [Unreleased]
 
+## [0.12.0] - 2027-01-02
+
 ### Added
 
 - Release binaries for macOS 11 or newer, on Apple silicon and on Intel:
   `enclave-<version>-darwin-arm64` and `enclave-<version>-darwin-amd64`, with checksums and
   signed build provenance like the Linux ones. They are not signed or notarized by Apple.
   CI lints, tests and builds enclave on both kinds of Mac. Linux stays the primary target.
+  The 0.11.0 release also got macOS binaries after it was published.
 - [docs/compatibility.md](docs/compatibility.md): what enclave will keep working from one
   release to the next once it reaches 1.0, what is left out, and what already holds today.
 
@@ -206,7 +209,8 @@ The first published release.
 - Static Linux binaries for amd64 and arm64 with a `SHA256SUMS` file, and a multi-architecture
   image, `ghcr.io/wrkode/enclave`.
 
-[Unreleased]: https://github.com/wrkode/enclave/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/wrkode/enclave/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/wrkode/enclave/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/wrkode/enclave/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/wrkode/enclave/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/wrkode/enclave/compare/v0.8.0...v0.9.0
