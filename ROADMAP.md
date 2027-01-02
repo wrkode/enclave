@@ -14,9 +14,15 @@ Nothing at the moment.
 
 ## Towards 1.0
 
+What 1.0 will promise is written down in [docs/compatibility.md](docs/compatibility.md). To get
+there:
+
 - A content manifest at `v1`, after the `v1alpha1` format has seen real use.
-- A written compatibility promise for the store, the archive and the manifest: what a 1.x
-  release may and may not change.
+- A verification policy at `v1`, on the same terms.
+- Kinds of item a release does not know are refused rather than treated as images, so that an
+  older release cannot misread a store written by a newer one.
+- Tests that read stores and archives written by earlier releases, so that the promise is
+  checked on every change.
 
 ## Not planned
 

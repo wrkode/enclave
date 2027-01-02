@@ -41,6 +41,8 @@ runs on. `hack/build-static.sh amd64 arm64` builds both static binaries locally 
   `tests/common` has helpers for a local registry and store.
 - Update the README and `docs/design.md` when commands, flags, the manifest format or the
   store layout change.
+- Keep to [docs/compatibility.md](docs/compatibility.md): a change to a stable interface is
+  listed in the changelog, and from 1.0 waits for a major release.
 - Messages and help text are plain and calm: sentence case, no exclamation marks, and say what
   happened and what to do next.
 - Code comments describe the code as it is, with the reason when it is not obvious. Change
