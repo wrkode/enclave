@@ -1,6 +1,7 @@
 /target
 /store
 *.tar.zst
+!/tests/fixtures/stores/*/store.tar.zst
 *.partial
 .DS_Store
 /dist
