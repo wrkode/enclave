@@ -50,6 +50,13 @@ pub enum Error {
     #[error("{0}")]
     Ambiguous(String),
 
+    #[error("{name} is of kind {kind:?}, which this release of enclave does not know. {remedy}")]
+    UnknownKind {
+        name: String,
+        kind: String,
+        remedy: &'static str,
+    },
+
     #[error("invalid store at {path}: {reason}")]
     InvalidStore { path: String, reason: String },
 

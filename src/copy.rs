@@ -58,6 +58,15 @@ pub async fn copy(
     let mut entries = store.entries()?;
     entries.sort_by_key(|entry| entry.kind == Kind::Referrer);
     for entry in entries {
+        if entry.kind == Kind::Unknown {
+            out.warn(&format!(
+                "{}: of kind {:?}, which this release of enclave does not know, skipped",
+                entry.name,
+                entry.kind_name()
+            ));
+            report.skipped.push(entry.name);
+            continue;
+        }
         let Some(Served {
             repository, tag, ..
         }) = served(&entry)

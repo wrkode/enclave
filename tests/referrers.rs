@@ -130,13 +130,13 @@ async fn referrers_come_through_the_api_and_survive_save_and_load() {
     assert_verified(&pulled);
 
     let listing = pulled.list().unwrap();
-    let row = listing.iter().find(|l| l.kind == Kind::Image).unwrap();
+    let row = listing.iter().find(|l| l.kind == "image").unwrap();
     assert_eq!(row.referrers, Some(4));
     let referrer = listing
         .iter()
         .find(|l| l.digest == source.on_index.digest)
         .unwrap();
-    assert_eq!(referrer.kind, Kind::Referrer);
+    assert_eq!(referrer.kind, "referrer");
     assert_eq!(
         referrer.subject.as_deref(),
         Some(source.image.index.digest.as_str())
@@ -287,7 +287,7 @@ async fn a_platform_filter_takes_the_referrers_of_what_it_keeps() {
             .list()
             .unwrap()
             .iter()
-            .find(|l| l.kind == Kind::Image)
+            .find(|l| l.kind == "image")
             .unwrap()
             .referrers,
         Some(3)
@@ -774,9 +774,9 @@ async fn a_referrer_that_is_an_index_comes_with_its_manifests() {
         .iter()
         .find(|l| l.digest == referrer.digest)
         .unwrap();
-    assert_eq!(row.kind, Kind::Referrer);
+    assert_eq!(row.kind, "referrer");
     assert_eq!(row.artifact_type.as_deref(), Some(SBOM_TYPE));
-    let image_row = listing.iter().find(|l| l.kind == Kind::Image).unwrap();
+    let image_row = listing.iter().find(|l| l.kind == "image").unwrap();
     assert_eq!(image_row.referrers, Some(1));
 
     // Served again: listed as an index with its type, and each of its manifests is there.

@@ -36,7 +36,7 @@ fn only_what_the_sync_named_is_kept() {
             .list()
             .unwrap()
             .iter()
-            .filter(|l| l.kind == enclave::store::Kind::Signature)
+            .filter(|l| l.kind == "signature")
             .count(),
         1,
         "the dropped image's signature goes with it"

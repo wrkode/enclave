@@ -85,6 +85,15 @@ and, depending on the kind:
 
 Entries written by other tools have no kind annotation and are treated as images.
 
+A kind annotation this release does not know was written by a newer release of enclave, which
+may need content this release cannot find. Such an entry is read: `list` shows its kind as
+recorded, `verify` checks the blobs it can reach, and `save` archives it. It is not served,
+extracted or copied; `copy` skips it with a warning. Nothing changes a store that holds one:
+`add`, `sync`, `remove` and `load` stop before doing any work, and, whatever calls them,
+rewriting `index.json` and collecting garbage refuse too. `load` also refuses an archive that
+holds one, as soon as it reads the archive's `index.json`, which `save` writes before the
+blobs.
+
 ### Names
 
 | Kind | Name | Example |

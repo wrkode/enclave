@@ -57,6 +57,8 @@ pub fn served(entry: &Entry) -> Option<Served> {
             let (name, tag) = entry.name.split_once(':')?;
             (None, name.to_string(), Some(tag.to_string()))
         }
+        // What a kind this release does not know should be served as is not known either.
+        Kind::Unknown => return None,
         Kind::File => {
             let name = entry.name.to_ascii_lowercase();
             if !is_valid_component(&name) {

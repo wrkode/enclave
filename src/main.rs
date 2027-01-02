@@ -646,7 +646,7 @@ async fn run(cli: Cli) -> Result<()> {
 fn print_table(listings: &[enclave::store::Listing]) {
     let shown: Vec<&enclave::store::Listing> = listings
         .iter()
-        .filter(|l| l.kind != enclave::store::Kind::Referrer)
+        .filter(|l| l.kind != enclave::store::Kind::Referrer.as_str())
         .collect();
     let width = shown
         .iter()
@@ -670,7 +670,7 @@ fn print_table(listings: &[enclave::store::Listing]) {
         println!(
             "{:<width$}  {:<9}  {:<19}  {:>10}  {referrers:>9}  {platforms}",
             listing.name,
-            listing.kind.as_str(),
+            listing.kind,
             &listing.digest.as_str()[..19],
             human(listing.size),
         );
