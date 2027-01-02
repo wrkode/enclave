@@ -1,0 +1,2 @@
+# Store fixtures are content-addressed: their bytes must never be changed on checkout.
+tests/fixtures/stores/** -text

@@ -141,8 +141,10 @@ to do about it.
 What already holds:
 
 - The store is an OCI image layout, and every release so far has read stores written by the
-  releases before it.
-- Archives carry the store's layout, so the same is true of them.
+  releases before it. Archives carry the store's layout, so the same is true of them.
+- Tests check this on every change. They keep stores and archives written by earlier releases,
+  from 0.2.0 on, and check that this release can still list, verify, serve, extract, change and
+  load each one.
 - The content manifest and the verification policy are at `v1alpha1`. Each is expected to
   reach `v1`, which 1.0 will cover, once the format has seen real use; a `v1alpha1` file may
   need changes then. The [roadmap](../ROADMAP.md) tracks this.

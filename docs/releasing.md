@@ -55,6 +55,16 @@ The `image` run on a tag waits for any `image` run still building the same commi
 5. Edit the release notes on GitHub if the generated ones need context, for example a change
    that needs action from users.
 
+6. Add a store written by the new release to the tests, and open a pull request with it:
+
+   ```sh
+   hack/store-fixture.sh ./enclave-$version-darwin-arm64
+   ```
+
+   Use the binary for the machine you are on. The script needs crane, cosign, helm and
+   python3. It writes `tests/fixtures/stores/$version`, which `tests/older_stores.rs` picks up
+   without any other change.
+
 ## Repairing a release
 
 If publishing fails after the tag exists, run the `release` workflow by hand with the tag as

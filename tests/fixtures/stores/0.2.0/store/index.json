@@ -1,0 +1,78 @@
+{
+  "schemaVersion": 2,
+  "mediaType": "application/vnd.oci.image.index.v1+json",
+  "manifests": [
+    {
+      "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+      "digest": "sha256:6ed93a593a80a985c35043c41cfeaaea591f07f46741f9218c52b3f451ae179b",
+      "size": 423,
+      "annotations": {
+        "dev.wrkode.enclave.kind": "image",
+        "org.opencontainers.image.ref.name": "127.0.0.1:5077/fixture/app:1.0"
+      }
+    },
+    {
+      "mediaType": "application/vnd.oci.image.manifest.v1+json",
+      "digest": "sha256:7c86febc6d115e2c9efe07ef128a61500a5fde7aad680af951c22b79a2bafb71",
+      "size": 558,
+      "annotations": {
+        "dev.wrkode.enclave.kind": "signature",
+        "dev.wrkode.enclave.subject": "sha256:6ed93a593a80a985c35043c41cfeaaea591f07f46741f9218c52b3f451ae179b",
+        "org.opencontainers.image.ref.name": "127.0.0.1:5077/fixture/app:sha256-6ed93a593a80a985c35043c41cfeaaea591f07f46741f9218c52b3f451ae179b.sig"
+      }
+    },
+    {
+      "mediaType": "application/vnd.oci.image.index.v1+json",
+      "digest": "sha256:80823f7a81528738613c30ce01d4a1685750fec91d03c1d3a4d2860553e13cbc",
+      "size": 607,
+      "annotations": {
+        "dev.wrkode.enclave.kind": "image",
+        "dev.wrkode.enclave.platforms": "linux/arm64",
+        "org.opencontainers.image.ref.name": "127.0.0.1:5077/fixture/multi:1.0"
+      }
+    },
+    {
+      "mediaType": "application/vnd.oci.image.manifest.v1+json",
+      "digest": "sha256:e6162fc9899875c5d5c97c516cf38251939038dc7965dd8bb3e00d91fc2facd6",
+      "size": 1011,
+      "artifactType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+      "annotations": {
+        "dev.wrkode.enclave.kind": "referrer",
+        "dev.wrkode.enclave.subject": "sha256:80823f7a81528738613c30ce01d4a1685750fec91d03c1d3a4d2860553e13cbc",
+        "org.opencontainers.image.ref.name": "127.0.0.1:5077/fixture/multi@sha256:e6162fc9899875c5d5c97c516cf38251939038dc7965dd8bb3e00d91fc2facd6"
+      }
+    },
+    {
+      "mediaType": "application/vnd.oci.image.manifest.v1+json",
+      "digest": "sha256:39c22956b78f32c2a9098036643daee716f3bee3dee15436fe7c48190e1bda88",
+      "size": 516,
+      "annotations": {
+        "dev.wrkode.enclave.chart.name": "classic-chart",
+        "dev.wrkode.enclave.chart.version": "2.0.0",
+        "dev.wrkode.enclave.kind": "chart",
+        "org.opencontainers.image.ref.name": "classic-chart:2.0.0"
+      }
+    },
+    {
+      "mediaType": "application/vnd.oci.image.manifest.v1+json",
+      "digest": "sha256:0a7f4c5f64aeb4b7e850bfb0ebd7a85fb529619226fca611e7f1a5c4507255e8",
+      "size": 509,
+      "artifactType": "application/vnd.wrkode.enclave.file.v1",
+      "annotations": {
+        "dev.wrkode.enclave.kind": "file",
+        "org.opencontainers.image.ref.name": "hello.txt"
+      }
+    },
+    {
+      "mediaType": "application/vnd.oci.image.manifest.v1+json",
+      "digest": "sha256:6ee98e666343728d95a3ce0c924b467d692b78bd4d1bdd5de032ef42af6cb375",
+      "size": 523,
+      "annotations": {
+        "dev.wrkode.enclave.chart.name": "registry-chart",
+        "dev.wrkode.enclave.chart.version": "1.0.0",
+        "dev.wrkode.enclave.kind": "chart",
+        "org.opencontainers.image.ref.name": "registry-chart:1.0.0"
+      }
+    }
+  ]
+}

@@ -19,8 +19,6 @@ there:
 
 - A content manifest at `v1`, after the `v1alpha1` format has seen real use.
 - A verification policy at `v1`, on the same terms.
-- Tests that read stores and archives written by earlier releases, so that the promise is
-  checked on every change.
 
 ## Not planned
 

@@ -1,0 +1,1 @@
+{"architecture":"arm64","created":"0001-01-01T00:00:00Z","history":[{"created":"0001-01-01T00:00:00Z"}],"os":"linux","rootfs":{"type":"layers","diff_ids":["sha256:eb528e7ce4d3cb471138350a7fb152fd429d36eb34ef92e397bd846fb15b0b6a"]},"config":{}}
