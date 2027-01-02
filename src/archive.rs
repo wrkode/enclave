@@ -223,7 +223,15 @@ fn load_from_with_policy(
                 layout_seen = true;
             }
             Member::Index => {
-                index_bytes = Some(read_capped(&mut entry, MAX_INDEX_BYTES, INDEX_FILE)?);
+                let bytes = read_capped(&mut entry, MAX_INDEX_BYTES, INDEX_FILE)?;
+                // `save` writes the index before the blobs, so an archive from a newer
+                // release is refused before any of its blobs are written.
+                for entry in entries_of(parse_index(&bytes)?) {
+                    entry.check_known(
+                        "A newer release saved it; load this archive with that release or a later one.",
+                    )?;
+                }
+                index_bytes = Some(bytes);
             }
             Member::Blob(digest) => {
                 if !seen.insert(digest.clone()) {

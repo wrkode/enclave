@@ -53,6 +53,11 @@ pub fn payload(store: &Store, entry: &Entry) -> Result<Payload> {
             content: chart::content_layer(store, entry)?,
             content_type: "application/gzip",
         }),
+        Kind::Unknown => Err(Error::UnknownKind {
+            name: entry.name.clone(),
+            kind: entry.kind_name().to_string(),
+            remedy: "Extract it with the release that added that kind, or a later one.",
+        }),
         Kind::Image | Kind::Signature | Kind::Referrer => Err(Error::Unsupported(format!(
             "{} is of kind {}; only files and charts can be written out as a file",
             entry.name,

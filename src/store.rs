@@ -36,6 +36,10 @@ pub enum Kind {
     File,
     Signature,
     Referrer,
+    /// A kind a newer release of enclave records, which this release does not know. Such an
+    /// entry is read but never served, extracted or copied, and the store is not changed while
+    /// it holds one, because this release cannot tell which content the entry needs.
+    Unknown,
 }
 
 impl Kind {
@@ -46,6 +50,7 @@ impl Kind {
             Kind::File => "file",
             Kind::Signature => "signature",
             Kind::Referrer => "referrer",
+            Kind::Unknown => "unknown",
         }
     }
 
@@ -70,7 +75,8 @@ pub struct Entry {
 }
 
 impl Entry {
-    // Entries written by other tools have no kind annotation and are treated as images.
+    // Entries written by other tools have no kind annotation and are treated as images. A kind
+    // annotation this release does not know comes from a newer release of enclave.
     fn from_descriptor(descriptor: Descriptor) -> Self {
         let name = descriptor
             .annotations
@@ -80,13 +86,33 @@ impl Entry {
         let kind = descriptor
             .annotations
             .get(ANN_KIND)
-            .and_then(|k| Kind::parse(k))
-            .unwrap_or(Kind::Image);
+            .map_or(Kind::Image, |k| Kind::parse(k).unwrap_or(Kind::Unknown));
         Entry {
             name,
             kind,
             descriptor,
         }
+    }
+
+    /// The kind as recorded in the entry, which for an unknown kind is the newer release's name
+    /// for it.
+    pub fn kind_name(&self) -> &str {
+        match self.kind {
+            Kind::Unknown => self.annotation(ANN_KIND).unwrap_or("unknown"),
+            kind => kind.as_str(),
+        }
+    }
+
+    /// Refuses an entry of a kind this release does not know; `remedy` says what to do instead.
+    pub fn check_known(&self, remedy: &'static str) -> Result<()> {
+        if self.kind == Kind::Unknown {
+            return Err(Error::UnknownKind {
+                name: self.name.clone(),
+                kind: self.kind_name().to_string(),
+                remedy,
+            });
+        }
+        Ok(())
     }
 
     pub fn annotation(&self, key: &str) -> Option<&str> {
@@ -104,7 +130,7 @@ impl Entry {
             Kind::Image | Kind::Signature | Kind::Referrer => Reference::parse(&self.name)
                 .ok()
                 .map(|r| format!("{}/{}", r.registry, r.repository)),
-            Kind::Chart | Kind::File => None,
+            Kind::Chart | Kind::File | Kind::Unknown => None,
         }
     }
 
@@ -113,7 +139,7 @@ impl Entry {
         match self.kind {
             Kind::Chart => self.name.split(':').next(),
             Kind::Signature | Kind::Referrer => self.annotation(ANN_CHART_NAME),
-            Kind::Image | Kind::File => None,
+            Kind::Image | Kind::File | Kind::Unknown => None,
         }
     }
 
@@ -166,7 +192,8 @@ impl Closure {
 #[serde(rename_all = "camelCase")]
 pub struct Listing {
     pub name: String,
-    pub kind: Kind,
+    /// The kind as recorded in the entry; see [`Entry::kind_name`].
+    pub kind: String,
     pub digest: Digest,
     pub size: u64,
     pub platforms: Vec<String>,
@@ -244,12 +271,22 @@ impl Store {
         let root = root.into();
         fs::create_dir_all(&root).map_err(|e| Error::path(&root, e))?;
         let lock = WriteLock::acquire(&root, waiting)?;
-        Ok((Store::open(root)?, lock))
+        let store = Store::open(root)?;
+        store.check_writable()?;
+        Ok((store, lock))
     }
 
     /// Takes the write lock of an open store; `waiting` is as for [`Store::open_locked`].
     pub fn lock(&self, waiting: impl FnOnce()) -> Result<WriteLock> {
-        WriteLock::acquire(&self.root, waiting)
+        let lock = WriteLock::acquire(&self.root, waiting)?;
+        self.check_writable()?;
+        Ok(lock)
+    }
+
+    /// Refuses to go on when the store holds an entry of a kind this release does not know,
+    /// before a command that changes the store starts its work.
+    pub fn check_writable(&self) -> Result<()> {
+        check_known(&self.entries()?)
     }
 
     /// Takes the store's lock shared, so that a command changing the store waits until this is
@@ -525,7 +562,10 @@ impl Store {
         parse_index(&bytes)
     }
 
+    // Every change to `index.json` passes through here, so no change is made to a store that
+    // holds an entry of a kind this release does not know.
     fn write_index(&self, index: &Index) -> Result<()> {
+        check_known(&entries_of(index.clone()))?;
         let mut bytes = serde_json::to_vec_pretty(index).map_err(|e| Error::json(INDEX_FILE, e))?;
         bytes.push(b'\n');
         self.write_atomic(INDEX_FILE, &bytes)
@@ -605,7 +645,7 @@ impl Store {
                     .name
                     .split_once('/')
                     .is_some_and(|(_, without_host)| without_host == input),
-                Kind::File | Kind::Signature | Kind::Referrer => false,
+                Kind::File | Kind::Signature | Kind::Referrer | Kind::Unknown => false,
             })
             .collect();
         match matches.as_slice() {
@@ -820,7 +860,7 @@ impl Store {
             .iter()
             .map(|entry| Listing {
                 name: entry.name.clone(),
-                kind: entry.kind,
+                kind: entry.kind_name().to_string(),
                 digest: entry.descriptor.digest.clone(),
                 size: self.closure(entry).size(),
                 platforms: match entry.kind {
@@ -883,6 +923,7 @@ impl Store {
 
     /// Deletes blobs no entry refers to, and leftovers of interrupted writes.
     pub fn gc(&self) -> Result<GcReport> {
+        check_known(&self.entries()?)?;
         let reachable = self.reachable()?.blobs;
         let mut report = GcReport::default();
         for (name, path, size) in self.blob_files()? {
@@ -955,6 +996,15 @@ pub fn parse_index(bytes: &[u8]) -> Result<Index> {
         });
     }
     Ok(index)
+}
+
+const STORE_REMEDY: &str =
+    "A newer release wrote it; change this store with that release or a later one.";
+
+fn check_known(entries: &[Entry]) -> Result<()> {
+    entries
+        .iter()
+        .try_for_each(|entry| entry.check_known(STORE_REMEDY))
 }
 
 pub fn entries_of(index: Index) -> Vec<Entry> {

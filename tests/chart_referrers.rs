@@ -80,7 +80,7 @@ async fn a_chart_comes_with_its_referrers_and_they_are_served_with_it() {
         .list()
         .unwrap()
         .into_iter()
-        .find(|l| l.kind == Kind::Chart)
+        .find(|l| l.kind == "chart")
         .unwrap();
     assert_eq!(row.referrers, Some(1));
 

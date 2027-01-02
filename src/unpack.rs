@@ -29,7 +29,7 @@ pub fn unpack(
         return Err(Error::Unsupported(format!(
             "{} is of kind {}; only images can be unpacked",
             entry.name,
-            entry.kind.as_str()
+            entry.kind_name()
         )));
     }
     let (manifest, platform) = select(store, entry, platform)?;

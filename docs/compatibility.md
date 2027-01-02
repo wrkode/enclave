@@ -41,9 +41,9 @@ Every 1.x release reads and changes a store written by 1.0 or by any earlier 1.x
 without converting it. A store stays readable by the OCI tools that read image layouts.
 
 A minor release may add annotations and kinds of item. A release ignores annotations it does
-not know. It does not yet recognise kinds it does not know: it treats such an entry as an
-image, the way it treats entries written by other tools. So use a store with the release that
-wrote it, or with a later one.
+not know. An entry of a kind it does not know, which a newer release wrote, is listed and
+checked but not served, extracted or copied, and the release refuses to change the store while
+it holds one; change such a store with the newer release.
 
 Not stable: what is under `tmp/`, including partial downloads. A release may delete them
 rather than continue them.
@@ -54,8 +54,8 @@ The archive that `enclave save` writes is a tar stream compressed with zstd, hol
 store's layout, as [docs/design.md](design.md#the-archive) describes. Every 1.x release loads
 an archive saved by 1.0 or by any earlier 1.x release.
 
-An archive is the store's content, so an archive holding a kind of item added in a later
-release has the same limits as such a store.
+A release refuses to load an archive that holds a kind of item it does not know, before it
+writes any of the archive's blobs.
 
 Saving an unchanged store twice with the same release gives identical bytes. Different
 releases may produce different bytes for the same store, for example after an update to the

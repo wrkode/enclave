@@ -15,6 +15,14 @@ when it does.
 - [docs/compatibility.md](docs/compatibility.md): what enclave will keep working from one
   release to the next once it reaches 1.0, what is left out, and what already holds today.
 
+### Changed
+
+- An entry whose kind this release does not know, as a newer release may write, is no longer
+  read as an image. It is listed with its recorded kind and checked by `verify`, but not served,
+  extracted or copied, and `add`, `sync`, `remove` and `load` refuse to change a store that
+  holds one. `load` refuses an archive that holds one before writing any of its blobs. Entries
+  without a kind, written by other tools, are still read as images.
+
 ## [0.11.0] - 2026-12-30
 
 ### Added
