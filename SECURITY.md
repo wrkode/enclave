@@ -35,9 +35,14 @@ enclave's security properties and their limits are described in
 - a server, client or archive reader that can be made to use unbounded memory, or to crash,
   from input it receives
 - anything that lets a client of `serve registry` or `serve files` change the store
+- a client let in by `--client-ca` without a valid certificate from that authority, or with a
+  revoked one listed in `--client-crl`
+- an image or chart accepted by a verification policy whose rules should refuse it
 
 These are known limits rather than vulnerabilities:
 
-- the servers do not authenticate clients; anyone who can reach them can read the whole store
-- signatures and other referrers are stored and served, not verified
+- without `--client-ca`, the servers do not authenticate clients, and anyone who can reach
+  them can read the whole store; with it, every client that is let in can read the whole store
+- without a verification policy, signatures and other referrers are stored and served, not
+  verified; with one, certificates are not checked for revocation
 - someone with write access to the store directory can change what is served
