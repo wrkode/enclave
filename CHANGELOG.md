@@ -12,6 +12,8 @@ when it does.
   `enclave-<version>-darwin-arm64` and `enclave-<version>-darwin-amd64`, with checksums and
   signed build provenance like the Linux ones. They are not signed or notarized by Apple.
   CI lints, tests and builds enclave on both kinds of Mac. Linux stays the primary target.
+- [docs/compatibility.md](docs/compatibility.md): what enclave will keep working from one
+  release to the next once it reaches 1.0, what is left out, and what already holds today.
 
 ## [0.11.0] - 2026-12-30
 

@@ -13,7 +13,8 @@ embed in an operating system image for an edge node.
 
 The current release is 0.11.0. The store format is the OCI image layout, so other OCI tools
 can read it. Until 1.0 the command line and the manifest format may still change; each release
-lists what changed in [CHANGELOG.md](CHANGELOG.md).
+lists what changed in [CHANGELOG.md](CHANGELOG.md), and
+[docs/compatibility.md](docs/compatibility.md) says what 1.0 will promise to keep working.
 
 ## How it fits together
 
